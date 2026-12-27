@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>All 5 Zombies + Aswang Boss Verify</title>
+    <style>html,body{margin:0;overflow:hidden;background:#3a4d66;}canvas{display:block;}</style>
+  </head>
+  <body>
+    <script type="module">
+      import * as THREE from 'three';
+      import RAPIER from '@dimforge/rapier3d-compat';
+      import { Arena } from './src/world/Arena.ts';
+      import { SoundFX } from './src/audio/SoundFX.ts';
+      import { ZombieManager } from './src/enemies/ZombieManager.ts';
+      import { ZombieVariant } from './src/types.ts';
+
+      await RAPIER.init();
+      const renderer = new THREE.WebGLRenderer({ antialias: true });
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      renderer.shadowMap.enabled = true;
+      renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+      renderer.toneMapping = THREE.ACESFilmicToneMapping;
+      renderer.toneMappingExposure = 1.08;
+      renderer.outputColorSpace = THREE.SRGBColorSpace;
+      document.body.appendChild(renderer.domElement);
+
+      const scene = new THREE.Scene();
+      scene.background = new THREE.Color(0x3a4d66);
+      scene.fog = new THREE.FogExp2(0x3a4d66, 0.0085);
+
+      const camera = new THREE.PerspectiveCamera(50, window.innerWidth / window.innerHeight, 0.05, 180);
+      const world = new RAPIER.World({ x: 0, y: -24, z: 0 });
+      const arena = new Arena(world);
+      scene.add(arena.group);
+
+      const sfx = new SoundFX();
+      const zm = new ZombieManager(scene, arena, sfx);
+      const waitReady = () => new Promise((resolve) => {
+        const chk = () => {
+          if (zm.standardTemplate && zm.runnerTemplate && zm.rangedTemplate && zm.tankTemplate && zm.bossTemplate && zm.balutEggTemplate) resolve();
+          else setTimeout(chk, 50);
+        };
+        chk();
+      });
+      zm.startWave(15); // Wave 15 spawns Aswang Boss + all 4 zombie variants!
+      await waitReady();
+
+      const picks = {
+        BOSS: zm.zombies.find(z => z.variant === ZombieVariant.BOSS),
+        RUNNER: zm.zombies.find(z => z.variant === ZombieVariant.RUNNER),
+        STANDARD: zm.zombies.find(z => z.variant === ZombieVariant.STANDARD),
+        RANGED: zm.zombies.find(z => z.variant === ZombieVariant.RANGED),
+        TANK: zm.zombies.find(z => z.variant === ZombieVariant.TANK),
+      };
+      for (const z of zm.zombies) {
+        if (!Object.values(picks).includes(z)) z.root.visible = false;
+      }
+      const gy = arena.getGroundHeight(0, 0);
+      if (picks.BOSS) {
+        picks.BOSS.root.position.set(0.0, gy + 0.15, -1.65);
+        picks.BOSS.root.rotation.y = 0.0;
+        picks.BOSS.bodyPivot.rotation.x = 0.08;
+        picks.BOSS.leftArm.rotation.x = -0.85;
+        picks.BOSS.rightArm.rotation.x = -0.92;
+      }
+      if (picks.RUNNER) {
+        picks.RUNNER.root.position.set(-4.1, gy, 0.85);
+        picks.RUNNER.root.rotation.y = 0.28;
+        picks.RUNNER.bodyPivot.rotation.x = 0.22;
+        if (picks.RUNNER.headPivot) picks.RUNNER.headPivot.rotation.x = -0.15;
+        picks.RUNNER.leftLeg.rotation.x = -0.65;
+        picks.RUNNER.rightLeg.rotation.x = 0.65;
+        picks.RUNNER.rightArm.rotation.x = -0.38;
+        picks.RUNNER.leftArm.rotation.x = -0.45;
+      }
+      if (picks.STANDARD) {
+        picks.STANDARD.root.position.set(-1.9, gy, 1.35);
+        picks.STANDARD.root.rotation.y = 0.12;
+        picks.STANDARD.bodyPivot.rotation.x = 0.08;
+        picks.STANDARD.leftLeg.rotation.x = 0.42;
+        picks.STANDARD.rightLeg.rotation.x = -0.42;
+        picks.STANDARD.leftArm.rotation.x = -1.15;
+        picks.STANDARD.rightArm.rotation.x = -1.52;
+      }
+      if (picks.RANGED) {
+        picks.RANGED.root.position.set(1.65, gy, 1.25);
+        picks.RANGED.root.rotation.y = -0.15;
+        picks.RANGED.bodyPivot.rotation.x = 0.08;
+        picks.RANGED.leftLeg.rotation.x = -0.42;
+        picks.RANGED.rightLeg.rotation.x = 0.42;
+        picks.RANGED.leftArm.rotation.x = -1.25;
+        picks.RANGED.rightArm.rotation.x = -0.65;
+        const flyingEgg = zm.balutEggTemplate.clone(true);
+        flyingEgg.position.set(1.05, gy + 1.55, 2.0);
+        flyingEgg.rotation.set(0.6, 0.3, 0.8);
+        flyingEgg.scale.setScalar(1.2);
+        scene.add(flyingEgg);
+      }
+      if (picks.TANK) {
+        picks.TANK.root.position.set(4.15, gy, 0.55);
+        picks.TANK.root.rotation.y = -0.28;
+        picks.TANK.bodyPivot.rotation.x = 0.06;
+        picks.TANK.leftLeg.rotation.x = -0.28;
+        picks.TANK.rightLeg.rotation.x = 0.28;
+        picks.TANK.leftArm.rotation.x = -0.26;
+        picks.TANK.rightArm.rotation.x = -0.14;
+      }
+      camera.position.set(0.0, gy + 2.25, 10.6);
+      camera.lookAt(0.0, gy + 1.85, -0.2);
+
+      let t = 0;
+      const animate = () => {
+        t += 0.016;
+        if (picks.BOSS) {
+          if (picks.BOSS.wingL && picks.BOSS.wingR) {
+            const flap = Math.sin(t * 4.5) * 0.36;
+            picks.BOSS.wingL.rotation.y = flap;
+            picks.BOSS.wingR.rotation.y = -flap;
+          }
+          if (picks.BOSS.tonguePivot) {
+            picks.BOSS.tonguePivot.rotation.z = Math.sin(t * 3.8) * 0.14;
+          }
+          if (picks.BOSS.bossAuraGroup) {
+            picks.BOSS.bossAuraGroup.rotation.y = t * 1.4;
+          }
+        }
+        renderer.render(scene, camera);
+        requestAnimationFrame(animate);
+      };
+      animate();
+    </script>
+  </body>
+</html>
