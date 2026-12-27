@@ -1,6 +1,8 @@
 import { DefenseType, GameState, PlayerCharacterId, ShopItemId, WeaponSlot } from '../types.ts';
 import type { HudSnapshot } from '../types.ts';
 
+export type SlotTapTarget = 'SLOT1' | 'SLOT2' | 'SKILL' | 'BARRICADE' | 'TURRET' | 'SHOP';
+
 export interface UIActions {
   onPlay: () => void;
   onSelectCharacter: (id: PlayerCharacterId) => void;
@@ -10,6 +12,8 @@ export interface UIActions {
   onToggleAutoSkip: () => void;
   onBuyItem: (item: ShopItemId) => void;
   onRestart: () => void;
+  onInstallApp?: () => void;
+  onSlotTap?: (slot: SlotTapTarget) => void;
 }
 
 /**
@@ -17,7 +21,7 @@ export interface UIActions {
  * Menu, Pause/Resume, Dynamic Crosshair + Hitmarkers, HUD, Intermission Shop, and Game Over.
  */
 export class UIManager {
-  private readonly root: HTMLElement;
+  public readonly root: HTMLElement;
   private readonly actions: UIActions;
 
   // Dynamic elements
@@ -57,6 +61,7 @@ export class UIManager {
   private slotBarricadeCount!: HTMLSpanElement;
   private slotTurret!: HTMLDivElement;
   private slotTurretCount!: HTMLSpanElement;
+  private slotShop!: HTMLDivElement;
 
   private bossHudEl!: HTMLDivElement;
   private bossNameEl!: HTMLDivElement;
@@ -71,7 +76,11 @@ export class UIManager {
   private toastEl!: HTMLDivElement;
 
   private menuOverlay!: HTMLDivElement;
+  private installBtn!: HTMLButtonElement;
+  private installOverlay!: HTMLDivElement;
+  private installStepsEl!: HTMLDivElement;
   private pauseOverlay!: HTMLDivElement;
+  private touchMode = false;
   private shopOverlay!: HTMLDivElement;
   private shopSubtitleEl!: HTMLDivElement;
   private shopCashEl!: HTMLDivElement;
@@ -210,7 +219,7 @@ export class UIManager {
               <span class="slot-name">TURRET</span>
               <span class="slot-count" data-el="slotTurretCount">x0</span>
             </div>
-            <div class="slot-box shop-slot">
+            <div class="slot-box shop-slot" data-el="slotShop">
               <span class="slot-key">B</span>
               <span class="slot-name">TINDAHAN</span>
             </div>
@@ -367,7 +376,26 @@ export class UIManager {
             <div class="ctrl-item"><span class="kbd">B</span> Tindahan</div>
             <div class="ctrl-item"><span class="kbd">5-9</span> Quick Buy</div>
           </div>
-          <button class="btn-primary btn-rakrakan" data-btn="play">SIMULAN ANG RAKRAKAN</button>
+          <div class="menu-touch-hint hidden">
+            <strong>Kaliwang Joystick:</strong> Galaw (itulak nang todo para tumakbo) ·
+            <strong>Kanang Screen:</strong> Ikot / Asinta ·
+            <strong>Buttons:</strong> Atake, Talon, Skill, Tindahan
+          </div>
+          <div class="menu-cta-row">
+            <button class="btn-primary btn-rakrakan" data-btn="play">SIMULAN ANG RAKRAKAN</button>
+            <button type="button" class="btn-secondary btn-install hidden" data-btn="installApp">📲 ILAGAY SA PHONE</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- PWA Install Guide Overlay (iOS Safari / Manual Add to Home Screen) -->
+      <div class="overlay-backdrop hidden" data-el="installOverlay">
+        <div class="overlay-card dialog-card install-card">
+          <div class="pinoy-flag-bar"></div>
+          <div class="game-eyebrow">Shortcut sa Phone</div>
+          <h2 class="game-title" style="font-size: 32px;">ILAGAY ANG RAKRAKAN</h2>
+          <div class="install-steps" data-el="installSteps"></div>
+          <button type="button" class="btn-primary" style="padding: 12px 28px; font-size: 16px;" data-btn="closeInstall">SIGE, OK!</button>
         </div>
       </div>
 
@@ -560,6 +588,7 @@ export class UIManager {
     this.slotBarricadeCount = q('slotBarricadeCount');
     this.slotTurret = q('slotTurret');
     this.slotTurretCount = q('slotTurretCount');
+    this.slotShop = q('slotShop');
 
     this.bossHudEl = q('bossHud');
     this.bossNameEl = q('bossName');
@@ -574,6 +603,9 @@ export class UIManager {
     this.toastEl = q('toast');
 
     this.menuOverlay = q('menuOverlay');
+    this.installBtn = this.root.querySelector<HTMLButtonElement>('[data-btn="installApp"]')!;
+    this.installOverlay = q('installOverlay');
+    this.installStepsEl = q('installSteps');
     this.pauseOverlay = q('pauseOverlay');
     this.shopOverlay = q('shopOverlay');
     this.shopSubtitleEl = q('shopSubtitle');
@@ -615,6 +647,25 @@ export class UIManager {
     this.hudAutoSkipBtn.addEventListener('click', () => this.actions.onToggleAutoSkip());
     this.shopAutoSkipBtn.addEventListener('click', () => this.actions.onToggleAutoSkip());
     this.root.querySelector('[data-btn="restart"]')?.addEventListener('click', () => this.actions.onRestart());
+    this.installBtn.addEventListener('click', () => this.actions.onInstallApp?.());
+    this.root.querySelector('[data-btn="closeInstall"]')?.addEventListener('click', () => {
+      this.installOverlay.classList.add('hidden');
+    });
+
+    // Make bottom slot strip directly tappable for mobile players (and clickable on desktop)
+    const bindSlot = (el: HTMLElement, target: SlotTapTarget) => {
+      el.addEventListener('pointerdown', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        this.actions.onSlotTap?.(target);
+      });
+    };
+    bindSlot(this.slotRifle, 'SLOT1');
+    bindSlot(this.slotPistol, 'SLOT2');
+    bindSlot(this.slotHanger, 'SKILL');
+    bindSlot(this.slotBarricade, 'BARRICADE');
+    bindSlot(this.slotTurret, 'TURRET');
+    bindSlot(this.slotShop, 'SHOP');
 
     const ids: ShopItemId[] = [
       ShopItemId.DAMAGE,
@@ -641,6 +692,43 @@ export class UIManager {
         this.actions.onSelectCharacter(chosen);
       });
     }
+  }
+
+  public setTouchMode(enabled: boolean): void {
+    this.touchMode = enabled;
+    this.root.classList.toggle('touch-mode', enabled);
+    const touchHint = this.root.querySelector('.menu-touch-hint');
+    const kbHint = this.root.querySelector('.menu-controls-compact');
+    touchHint?.classList.toggle('hidden', !enabled);
+    kbHint?.classList.toggle('hidden', enabled);
+  }
+
+  public setInstallButtonVisible(visible: boolean, label = '📲 ILAGAY SA PHONE'): void {
+    this.installBtn.classList.toggle('hidden', !visible);
+    this.installBtn.textContent = label;
+  }
+
+  public showInstallGuide(mode: 'ios' | 'manual'): void {
+    if (mode === 'ios') {
+      this.installStepsEl.innerHTML = `
+        <p>Para magkaroon ng <strong>Rakrakan</strong> icon sa Home Screen ng iPhone/iPad mo:</p>
+        <ol>
+          <li>Pindutin ang <strong>Share</strong> button (parisukat na may arrow pataas) sa Safari.</li>
+          <li>Mag-scroll pababa at piliin ang <strong>Add to Home Screen</strong>.</li>
+          <li>Pindutin ang <strong>Add</strong> — tapos buksan ang shortcut para maglaro nang fullscreen at offline!</li>
+        </ol>
+      `;
+    } else {
+      this.installStepsEl.innerHTML = `
+        <p>Para magkaroon ng <strong>Rakrakan</strong> shortcut sa phone o browser mo:</p>
+        <ol>
+          <li>Pindutin ang menu ng browser mo (<strong>⋮</strong> o <strong>⋯</strong>).</li>
+          <li>Piliin ang <strong>Install app</strong> o <strong>Add to Home screen</strong>.</li>
+          <li>Pagkatapos i-install, puwede nang laruin kahit offline!</li>
+        </ol>
+      `;
+    }
+    this.installOverlay.classList.remove('hidden');
   }
 
   public addCrosshairSpread(amount: number): void {
@@ -1049,9 +1137,13 @@ export class UIManager {
     if (snap.activePlacement) {
       this.placementHintEl.classList.remove('hidden');
       this.placementHintEl.classList.toggle('invalid', !snap.placementValid);
-      this.placementHintEl.textContent = snap.placementValid
-        ? `[LMB] Itayo · [R] Ikot · [RMB / 1] Kansela`
-        : `${snap.placementReason} · [RMB / 1] Kansela`;
+      this.placementHintEl.textContent = this.touchMode
+        ? snap.placementValid
+          ? `Pindutin [ITAYO] · [IKOT] · [KANS]`
+          : `${snap.placementReason} · [KANS]`
+        : snap.placementValid
+          ? `[LMB] Itayo · [R] Ikot · [RMB / 1] Kansela`
+          : `${snap.placementReason} · [RMB / 1] Kansela`;
     } else {
       this.placementHintEl.classList.add('hidden');
     }

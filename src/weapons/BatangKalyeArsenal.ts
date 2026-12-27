@@ -84,6 +84,7 @@ export class BatangKalyeArsenal {
   private recoilKick = 0;
   private suppressTimer = 0;
   private triggerHeld = false;
+  private externalTriggerHeld = false;
   private visible = false;
 
   private readonly baseOffset = new THREE.Vector3(0.24, -0.24, -0.44);
@@ -115,7 +116,9 @@ export class BatangKalyeArsenal {
     this.setActiveSlot('TIRADOR');
 
     this.handleMouseDown = (e: MouseEvent) => {
-      if (e.button === 0) this.triggerHeld = true;
+      if (e.button === 0 && !(e.target as Element | null)?.closest('button, .mobile-controls, .overlay-backdrop')) {
+        this.triggerHeld = true;
+      }
     };
     this.handleMouseUp = (e: MouseEvent) => {
       if (e.button === 0) this.triggerHeld = false;
@@ -170,7 +173,14 @@ export class BatangKalyeArsenal {
   public setVisible(v: boolean): void {
     this.visible = v;
     this.viewmodelRoot.visible = v;
-    if (!v) this.triggerHeld = false;
+    if (!v) {
+      this.triggerHeld = false;
+      this.externalTriggerHeld = false;
+    }
+  }
+
+  public setExternalTrigger(held: boolean): void {
+    this.externalTriggerHeld = held;
   }
 
   public suppressFire(duration: number): void {
@@ -438,7 +448,7 @@ export class BatangKalyeArsenal {
     let killed = false;
     let spread = 0;
 
-    if (canAttack && this.visible && !this.reloading && this.suppressTimer <= 0 && this.attackCooldown <= 0 && this.triggerHeld) {
+    if (canAttack && this.visible && !this.reloading && this.suppressTimer <= 0 && this.attackCooldown <= 0 && (this.triggerHeld || this.externalTriggerHeld)) {
       if (this.activeSlot === 'TIRADOR') {
         const res = this.fireTirador(blockingMeshes, zombies, onKill);
         this.attackCooldown = 0.36 / this.getFireRateMult();

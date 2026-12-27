@@ -77,6 +77,8 @@ export class KatipuneroArsenal {
   private suppressTimer = 0;
   private triggerHeld = false;
   private triggerJustPressed = false;
+  private externalTriggerHeld = false;
+  private externalTriggerJustPressed = false;
   private visible = false;
 
   private readonly baseOffset = new THREE.Vector3(0.30, -0.26, -0.44);
@@ -103,7 +105,7 @@ export class KatipuneroArsenal {
     this.setActiveSlot('ITAK');
 
     this.handleMouseDown = (e: MouseEvent) => {
-      if (e.button === 0) {
+      if (e.button === 0 && !(e.target as Element | null)?.closest('button, .mobile-controls, .overlay-backdrop')) {
         this.triggerHeld = true;
         this.triggerJustPressed = true;
       }
@@ -171,7 +173,16 @@ export class KatipuneroArsenal {
     if (!v) {
       this.triggerHeld = false;
       this.triggerJustPressed = false;
+      this.externalTriggerHeld = false;
+      this.externalTriggerJustPressed = false;
     }
+  }
+
+  public setExternalTrigger(held: boolean): void {
+    if (held && !this.externalTriggerHeld) {
+      this.externalTriggerJustPressed = true;
+    }
+    this.externalTriggerHeld = held;
   }
 
   public suppressFire(duration: number): void {
@@ -388,15 +399,17 @@ export class KatipuneroArsenal {
     let killed = false;
     let spread = 0;
 
+    const held = this.triggerHeld || this.externalTriggerHeld;
+    const pressed = this.triggerJustPressed || this.externalTriggerJustPressed;
     if (canAttack && this.visible && this.suppressTimer <= 0 && this.attackCooldown <= 0) {
-      if (this.activeSlot === 'ITAK' && this.triggerHeld) {
+      if (this.activeSlot === 'ITAK' && held) {
         const res = this.performItakCleave(zombies, onKill);
         this.attackCooldown = 0.40 / this.getFireRateMult();
         fired = res.fired;
         hit = res.hit;
         killed = res.killed;
         spread = res.crosshairSpread;
-      } else if (this.activeSlot === 'SIPA' && this.triggerJustPressed) {
+      } else if (this.activeSlot === 'SIPA' && pressed) {
         const k = this.trySipaKick(zombies, onKill);
         if (k.triggered) {
           this.attackCooldown = 0.45;
@@ -408,6 +421,7 @@ export class KatipuneroArsenal {
       }
     }
     this.triggerJustPressed = false;
+    this.externalTriggerJustPressed = false;
 
     // Update bowling-pin zombies slamming into crowds!
     for (let i = this.bowlingZombies.length - 1; i >= 0; i--) {

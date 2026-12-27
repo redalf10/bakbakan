@@ -33,6 +33,9 @@ export class PlayerController {
   private readonly eyeOffsetFromCenter = 0.68; // 1.58m above feet
 
   private readonly keys = new Set<string>();
+  private touchMoveX = 0;
+  private touchMoveY = 0;
+  private touchSprint = false;
   private readonly moveDir = new THREE.Vector3();
   private readonly forward = new THREE.Vector3();
   private readonly right = new THREE.Vector3();
@@ -123,9 +126,43 @@ export class PlayerController {
     this.enabled = enabled;
     if (!enabled) {
       this.keys.clear();
+      this.touchMoveX = 0;
+      this.touchMoveY = 0;
+      this.touchSprint = false;
       this.moveSpeedRatio = 0;
       this.isSprinting = false;
     }
+  }
+
+  public setTouchMove(x: number, y: number, sprint: boolean): void {
+    this.touchMoveX = THREE.MathUtils.clamp(x, -1, 1);
+    this.touchMoveY = THREE.MathUtils.clamp(y, -1, 1);
+    this.touchSprint = sprint;
+  }
+
+  public queueJump(): void {
+    if (this.enabled) {
+      this.jumpBufferTimer = 0.14;
+    }
+  }
+
+  public addLookDelta(dx: number, dy: number, sensitivity = 0.0046): void {
+    if (!this.enabled) return;
+    this.tempEuler.setFromQuaternion(this.camera.quaternion, 'YXZ');
+    // Remove temporary recoil kick before updating base aim so recoil never drifts
+    this.tempEuler.x -= this.appliedRecoilKick;
+    this.tempEuler.y -= dx * sensitivity;
+    this.tempEuler.x = THREE.MathUtils.clamp(
+      this.tempEuler.x - dy * sensitivity,
+      -Math.PI / 2 + 0.04,
+      Math.PI / 2 - 0.04,
+    );
+    this.tempEuler.x = THREE.MathUtils.clamp(
+      this.tempEuler.x + this.appliedRecoilKick,
+      -Math.PI / 2,
+      Math.PI / 2,
+    );
+    this.camera.quaternion.setFromEuler(this.tempEuler);
   }
 
   public lock(): void {
@@ -203,13 +240,15 @@ export class PlayerController {
       return;
     }
 
-    // Gather horizontal input relative to camera yaw
-    const moveForward =
+    // Gather horizontal input relative to camera yaw (keyboard + virtual touch stick)
+    const kbForward =
       (this.keys.has('KeyW') || this.keys.has('ArrowUp') ? 1 : 0) -
       (this.keys.has('KeyS') || this.keys.has('ArrowDown') ? 1 : 0);
-    const moveRight =
+    const kbRight =
       (this.keys.has('KeyD') || this.keys.has('ArrowRight') ? 1 : 0) -
       (this.keys.has('KeyA') || this.keys.has('ArrowLeft') ? 1 : 0);
+    const moveForward = kbForward !== 0 ? kbForward : this.touchMoveY;
+    const moveRight = kbRight !== 0 ? kbRight : this.touchMoveX;
 
     this.forward.set(0, 0, -1).applyQuaternion(this.camera.quaternion);
     this.forward.y = 0;
@@ -222,15 +261,16 @@ export class PlayerController {
     this.moveDir.set(0, 0, 0);
     this.moveDir.addScaledVector(this.forward, moveForward);
     this.moveDir.addScaledVector(this.right, moveRight);
-    const hasInput = this.moveDir.lengthSq() > 0.0001;
+    const moveMag = Math.min(1, this.moveDir.length());
+    const hasInput = moveMag > 0.001;
     if (hasInput) this.moveDir.normalize();
 
-    const sprintHeld = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight');
+    const sprintHeld = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight') || this.touchSprint;
     this.isSprinting = hasInput && sprintHeld && moveForward >= 0;
 
     const walkSpeed = 7.4 * this.speedMultiplier;
     const sprintSpeed = 11.2 * this.speedMultiplier;
-    const targetSpeed = hasInput ? (this.isSprinting ? sprintSpeed : walkSpeed) : 0;
+    const targetSpeed = hasInput ? (this.isSprinting ? sprintSpeed : walkSpeed) * moveMag : 0;
 
     // Smooth responsive acceleration & deceleration
     const accel = this.isGrounded ? (hasInput ? 18 : 14) : 7.5;

@@ -119,6 +119,8 @@ export class WeaponSystem {
   private reloadStagePlayed = 0;
   private triggerHeld = false;
   private triggerJustPressed = false;
+  private externalTriggerHeld = false;
+  private externalTriggerJustPressed = false;
   private recoilKickZ = 0;
   private recoilKickPitch = 0;
   private swayX = 0;
@@ -165,7 +167,7 @@ export class WeaponSystem {
     //   });
 
     this.handleMouseDown = (e: MouseEvent) => {
-      if (e.button === 0) {
+      if (e.button === 0 && !(e.target as Element | null)?.closest('button, .mobile-controls, .overlay-backdrop')) {
         this.triggerHeld = true;
         this.triggerJustPressed = true;
       }
@@ -363,20 +365,33 @@ export class WeaponSystem {
     if (!visible) {
       this.triggerHeld = false;
       this.triggerJustPressed = false;
+      this.externalTriggerHeld = false;
+      this.externalTriggerJustPressed = false;
       this.flashTimer = 0;
       this.muzzleFlashMesh.visible = false;
       this.muzzleLight.intensity = 0;
     } else {
       this.triggerHeld = false;
       this.triggerJustPressed = false;
+      this.externalTriggerHeld = false;
+      this.externalTriggerJustPressed = false;
       this.suppressTimer = Math.max(this.suppressTimer, 0.18);
     }
+  }
+
+  public setExternalTrigger(held: boolean): void {
+    if (held && !this.externalTriggerHeld) {
+      this.externalTriggerJustPressed = true;
+    }
+    this.externalTriggerHeld = held;
   }
 
   public suppressFire(durationSec: number): void {
     this.suppressTimer = Math.max(this.suppressTimer, durationSec);
     this.triggerHeld = false;
     this.triggerJustPressed = false;
+    this.externalTriggerHeld = false;
+    this.externalTriggerJustPressed = false;
   }
 
   public getWeaponName(): string {
@@ -626,8 +641,11 @@ export class WeaponSystem {
     this.viewmodelRoot.rotation.set(this.recoilKickPitch, this.swayX * 0.5, reloadTiltZ);
 
     // Check fire input
-    const wantsFire = cfg.automatic ? this.triggerHeld : this.triggerJustPressed;
+    const wantsFire = cfg.automatic
+      ? this.triggerHeld || this.externalTriggerHeld
+      : this.triggerJustPressed || this.externalTriggerJustPressed;
     this.triggerJustPressed = false;
+    this.externalTriggerJustPressed = false;
 
     if (!canShoot || !wantsFire || this.reloadTimer > 0 || this.fireCooldown > 0 || this.suppressTimer > 0) {
       return result;

@@ -105,6 +105,8 @@ export class NanayArsenal {
   private suppressTimer = 0;
   private triggerHeld = false;
   private triggerJustPressed = false;
+  private externalTriggerHeld = false;
+  private externalTriggerJustPressed = false;
   private visible = false;
 
   private readonly baseOffset = new THREE.Vector3(0.30, -0.26, -0.48);
@@ -136,7 +138,7 @@ export class NanayArsenal {
     this.setActiveSlot('TSINELAS');
 
     this.handleMouseDown = (e: MouseEvent) => {
-      if (e.button === 0) {
+      if (e.button === 0 && !(e.target as Element | null)?.closest('button, .mobile-controls, .overlay-backdrop')) {
         this.triggerHeld = true;
         this.triggerJustPressed = true;
       }
@@ -215,7 +217,16 @@ export class NanayArsenal {
     if (!v) {
       this.triggerHeld = false;
       this.triggerJustPressed = false;
+      this.externalTriggerHeld = false;
+      this.externalTriggerJustPressed = false;
     }
+  }
+
+  public setExternalTrigger(held: boolean): void {
+    if (held && !this.externalTriggerHeld) {
+      this.externalTriggerJustPressed = true;
+    }
+    this.externalTriggerHeld = held;
   }
 
   public suppressFire(duration: number): void {
@@ -473,20 +484,22 @@ export class NanayArsenal {
     let spread = 0;
 
     // 1. Handle Player Attack Input
+    const held = this.triggerHeld || this.externalTriggerHeld;
+    const pressed = this.triggerJustPressed || this.externalTriggerJustPressed;
     if (canAttack && this.visible && this.suppressTimer <= 0 && this.attackCooldown <= 0) {
-      if (this.activeSlot === 'TSINELAS' && this.triggerHeld && this.flyingTsinelas.length < 3) {
+      if (this.activeSlot === 'TSINELAS' && held && this.flyingTsinelas.length < 3) {
         this.spawnTsinelas();
         this.attackCooldown = 0.29 / this.getFireRateMult();
         fired = true;
         spread = 8;
-      } else if (this.activeSlot === 'WALIS' && this.triggerJustPressed) {
+      } else if (this.activeSlot === 'WALIS' && pressed) {
         const res = this.performWalisSweep(zombies, onKill);
         this.attackCooldown = 0.62 / this.getFireRateMult();
         fired = res.fired;
         hit = res.hit;
         killed = res.killed;
         spread = res.crosshairSpread;
-      } else if (this.activeSlot === 'HANGER' && this.triggerJustPressed) {
+      } else if (this.activeSlot === 'HANGER' && pressed) {
         if (this.tryDeployHangerTrap()) {
           this.attackCooldown = 0.35;
           fired = true;
@@ -495,6 +508,7 @@ export class NanayArsenal {
       }
     }
     this.triggerJustPressed = false;
+    this.externalTriggerJustPressed = false;
 
     // 2. Update Homing Boomerang Tsinelas projectiles!
     this.camera.getWorldPosition(this.tmpPos);
