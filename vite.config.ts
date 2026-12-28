@@ -2,6 +2,38 @@ import { createHash } from 'node:crypto'
 import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { join, relative, sep } from 'node:path'
 import { defineConfig, type Plugin } from 'vite'
+import { createMultiplayerRelay } from './server/mp-relay.mjs'
+
+function rakrakanLanRelayPlugin(): Plugin {
+  const attach = (server: {
+    middlewares: { use: (fn: (req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse, next: () => void) => void) => void }
+    httpServer: import('node:net').Server | null
+  }) => {
+    const relay = createMultiplayerRelay()
+    server.middlewares.use((req, res, next) => {
+      const addr = server.httpServer?.address()
+      const port = addr && typeof addr === 'object' ? addr.port : 5173
+      if (relay.handleInfoRequest(req, res, port)) return
+      next()
+    })
+    server.httpServer?.on('upgrade', (req, socket, head) => {
+      relay.handleUpgrade(req, socket as import('node:net').Socket, head)
+    })
+    server.httpServer?.on('close', () => {
+      relay.close()
+    })
+  }
+
+  return {
+    name: 'rakrakan-lan-mp-relay',
+    configureServer(server) {
+      attach(server)
+    },
+    configurePreviewServer(server) {
+      attach(server)
+    },
+  }
+}
 
 function collectFiles(rootDir: string, currentDir = rootDir): string[] {
   const results: string[] = []
@@ -147,6 +179,7 @@ self.addEventListener('fetch', (event) => {
   }
 
   const relPath = reqUrl.href.slice(self.registration.scope.length);
+  if (relPath.startsWith('__mp')) return;
   const isHeavyAsset = relPath.startsWith('models/') || relPath.startsWith('portraits/');
 
   if (isHeavyAsset) {
@@ -192,9 +225,15 @@ self.addEventListener('fetch', (event) => {
 // https://vite.dev/config/
 export default defineConfig({
   base: process.env.VITE_BASE_PATH || '/',
+  server: {
+    host: true,
+  },
+  preview: {
+    host: true,
+  },
   devtools: {
     // Remove this `apply` property to enable devtools for build as well
     apply: 'serve',
   },
-  plugins: [rakrakanServiceWorkerPlugin()],
+  plugins: [rakrakanLanRelayPlugin(), rakrakanServiceWorkerPlugin()],
 })

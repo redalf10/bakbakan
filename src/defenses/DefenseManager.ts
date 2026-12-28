@@ -8,10 +8,23 @@ import {
   DefenseType,
   makeCollisionGroups,
 } from '../types.ts';
+import { round2, type NetDefenseSnapshot } from '../net/protocol.ts';
 import type { Arena } from '../world/Arena.ts';
 import type { SoundFX } from '../audio/SoundFX.ts';
 import type { WeaponSystem } from '../weapons/WeaponSystem.ts';
 import type { ZombieManager } from '../enemies/ZombieManager.ts';
+
+export interface DefenseFireEvent {
+  defId: number;
+  fromX: number;
+  fromY: number;
+  fromZ: number;
+  toX: number;
+  toY: number;
+  toZ: number;
+  isLantaka: boolean;
+  blastRadius?: number;
+}
 
 export const BARRICADE_COST = 50;
 export const TURRET_COST = 150;
@@ -40,7 +53,9 @@ export interface PlacedDefense {
   turretLight?: THREE.PointLight;
   turretFlashMesh?: THREE.Mesh;
   turretLensMat?: THREE.MeshBasicMaterial;
+  isYero?: boolean;
   isLantaka?: boolean;
+  ownerDmgMult?: number;
   fireCooldown: number;
   flashTimer: number;
 }
@@ -97,6 +112,10 @@ export class DefenseManager {
 
   private nextId = 1;
   private userYawOffset = 0;
+  private remoteGuestMode = false;
+  private onRequestPlace: ((type: DefenseType, pos: THREE.Vector3, yaw: number) => void) | null = null;
+  private onTurretFireEvent: ((evt: DefenseFireEvent) => void) | null = null;
+  private onDefsChanged: (() => void) | null = null;
   private ghostGroup = new THREE.Group();
   private ghostBarricade!: THREE.Group;
   private ghostTurret!: THREE.Group;
@@ -475,6 +494,22 @@ export class DefenseManager {
     this.setGhostMaterial(activeGhost, valid);
   }
 
+  public setRemoteGuestMode(
+    enabled: boolean,
+    onRequestPlace: ((type: DefenseType, pos: THREE.Vector3, yaw: number) => void) | null = null,
+  ): void {
+    this.remoteGuestMode = enabled;
+    this.onRequestPlace = onRequestPlace;
+  }
+
+  public setHostCallbacks(
+    onTurretFire: ((evt: DefenseFireEvent) => void) | null,
+    onDefsChanged: (() => void) | null,
+  ): void {
+    this.onTurretFireEvent = onTurretFire;
+    this.onDefsChanged = onDefsChanged;
+  }
+
   public tryPlaceActive(): boolean {
     if (!this.activePlacement || !this.placementValid) {
       if (this.activePlacement) this.sfx.playError();
@@ -482,6 +517,14 @@ export class DefenseManager {
     }
 
     const type = this.activePlacement;
+    if (this.remoteGuestMode) {
+      const owned = type === DefenseType.BARRICADE ? this.barricadeCount : this.turretCount;
+      if (owned <= 0) return false;
+      this.onRequestPlace?.(type, this.ghostPos.clone(), this.ghostYaw);
+      this.sfx.playDeploy();
+      return true;
+    }
+
     if (type === DefenseType.BARRICADE) {
       if (this.barricadeCount <= 0) return false;
       this.barricadeCount -= 1;
@@ -495,7 +538,18 @@ export class DefenseManager {
     }
 
     this.sfx.playDeploy();
+    this.onDefsChanged?.();
     return true;
+  }
+
+  public spawnDefenseForOwner(
+    type: DefenseType,
+    pos: THREE.Vector3,
+    yaw: number,
+    opts: { isYero: boolean; isLantaka: boolean; maxHp: number; ownerDmgMult: number },
+  ): void {
+    this.spawnDefense(type, pos.clone(), yaw, opts);
+    this.onDefsChanged?.();
   }
 
   private createYeroBarricadeMesh(): THREE.Group {
@@ -607,9 +661,16 @@ export class DefenseManager {
     return { root, head, muzzle, flash, light };
   }
 
-  private spawnDefense(type: DefenseType, pos: THREE.Vector3, yaw: number): void {
-    const id = this.nextId++;
+  private spawnDefense(
+    type: DefenseType,
+    pos: THREE.Vector3,
+    yaw: number,
+    opts?: { id?: number; isYero?: boolean; isLantaka?: boolean; maxHp?: number; ownerDmgMult?: number },
+  ): void {
+    const id = opts?.id ?? this.nextId++;
     const isBarricade = type === DefenseType.BARRICADE;
+    const isYero = opts?.isYero ?? this.useYeroBarricade;
+    const useLantaka = opts?.isLantaka ?? this.useLantakaTurret;
 
     let mesh: THREE.Group;
     let turretHead: THREE.Group | undefined;
@@ -620,10 +681,10 @@ export class DefenseManager {
     let isLantaka = false;
 
     if (isBarricade) {
-      mesh = this.useYeroBarricade
+      mesh = isYero
         ? this.createYeroBarricadeMesh()
         : this.createBarricadeMesh(false);
-    } else if (this.useLantakaTurret) {
+    } else if (useLantaka) {
       const built = this.createLantakaMesh();
       mesh = built.root;
       turretHead = built.head;
@@ -668,7 +729,7 @@ export class DefenseManager {
       .setCollisionGroups(this.defenseCollisionGroups);
     const collider = this.world.createCollider(colliderDesc);
 
-    const maxHp = isBarricade ? this.barricadeMaxHp : isLantaka ? 280 : 240;
+    const maxHp = opts?.maxHp ?? (isBarricade ? this.barricadeMaxHp : isLantaka ? 280 : 240);
     this.defenses.push({
       id,
       type,
@@ -689,10 +750,106 @@ export class DefenseManager {
       turretLight,
       turretFlashMesh,
       turretLensMat,
+      isYero,
       isLantaka,
+      ownerDmgMult: opts?.ownerDmgMult,
       fireCooldown: isLantaka ? 1.8 : 0.2,
       flashTimer: 0,
     });
+  }
+
+  public exportNetSnapshots(): NetDefenseSnapshot[] {
+    return this.defenses.map((d) => ({
+      id: d.id,
+      type: d.type,
+      isYero: Boolean(d.isYero),
+      isLantaka: Boolean(d.isLantaka),
+      x: round2(d.position.x),
+      y: round2(d.position.y),
+      z: round2(d.position.z),
+      yaw: round2(d.yaw),
+      hp: Math.max(0, Math.round(d.hp)),
+      maxHp: d.maxHp,
+    }));
+  }
+
+  public applyNetSnapshots(defs: NetDefenseSnapshot[]): void {
+    const seen = new Set<number>();
+    for (const ds of defs) {
+      seen.add(ds.id);
+      let d = this.defenses.find((item) => item.id === ds.id);
+      if (!d) {
+        this.spawnDefense(ds.type, new THREE.Vector3(ds.x, ds.y, ds.z), ds.yaw, {
+          id: ds.id,
+          isYero: ds.isYero,
+          isLantaka: ds.isLantaka,
+          maxHp: ds.maxHp,
+        });
+        d = this.defenses[this.defenses.length - 1];
+      }
+      if (ds.hp < d.hp) d.hitShakeTimer = 0.14;
+      d.hp = ds.hp;
+      d.maxHp = ds.maxHp;
+      if (d.hp < d.maxHp) {
+        const ratio = Math.max(0, d.hp / Math.max(1, d.maxHp));
+        d.hpBarGroup.visible = true;
+        d.hpBarFill.scale.x = Math.max(0.01, ratio);
+        d.hpBarFill.position.x = -(1 - ratio) * 0.66;
+        d.hpBarMat.color.setHex(ratio > 0.5 ? 0x38e27d : ratio > 0.25 ? 0xf5b942 : 0xff4d57);
+      }
+    }
+
+    for (let i = this.defenses.length - 1; i >= 0; i--) {
+      const d = this.defenses[i];
+      if (!seen.has(d.id)) {
+        this.sfx.playBarricadeBreak();
+        this.spawnSplinters(d.position, d.type === DefenseType.BARRICADE ? 12 : 10);
+        this.group.remove(d.mesh);
+        d.hpBarMat.dispose();
+        this.world.removeCollider(d.collider, false);
+        this.defenses.splice(i, 1);
+      }
+    }
+  }
+
+  public triggerRemoteFire(evt: DefenseFireEvent, weaponSystem: WeaponSystem): void {
+    const d = this.defenses.find((item) => item.id === evt.defId);
+    const from = new THREE.Vector3(evt.fromX, evt.fromY, evt.fromZ);
+    const to = new THREE.Vector3(evt.toX, evt.toY, evt.toZ);
+    if (d && d.turretHead) {
+      d.turretHead.rotation.y = Math.atan2(evt.toX - d.position.x, evt.toZ - d.position.z) - d.yaw;
+      d.flashTimer = evt.isLantaka ? 0.22 : 0.05;
+      if (evt.isLantaka) d.hitShakeTimer = 0.28;
+      if (d.turretFlashMesh) d.turretFlashMesh.visible = true;
+      if (d.turretLight) d.turretLight.intensity = evt.isLantaka ? 9.5 : 3.2;
+    }
+
+    weaponSystem.spawnTracer(from, to, evt.isLantaka ? 0xffaa2b : 0x38d9ff);
+    weaponSystem.spawnImpactSparks(to, new THREE.Vector3(0, 1, 0), true);
+    if (evt.isLantaka) {
+      this.spawnSplinters(to, 16);
+      this.sfx.playBarricadeBreak();
+      const ringMat = new THREE.MeshBasicMaterial({
+        color: 0xff8a1a,
+        transparent: true,
+        opacity: 0.85,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      });
+      const ring = new THREE.Mesh(this.blastRingGeo, ringMat);
+      ring.rotation.x = -Math.PI / 2;
+      ring.position.set(to.x, this.arena.getGroundHeight(to.x, to.z) + 0.14, to.z);
+      this.scene.add(ring);
+      this.blastWaves.push({
+        mesh: ring,
+        mat: ringMat,
+        life: 0.55,
+        maxLife: 0.55,
+        maxRadius: evt.blastRadius ?? 6.5,
+      });
+    } else {
+      this.sfx.playTurretShot();
+    }
   }
 
   public findBlockingDefense(
@@ -752,6 +909,7 @@ export class DefenseManager {
       d.hpBarMat.dispose();
       this.world.removeCollider(d.collider, false);
       this.defenses.splice(idx, 1);
+      this.onDefsChanged?.();
     }
   }
 
@@ -922,6 +1080,10 @@ export class DefenseManager {
         }
       }
 
+      if (this.remoteGuestMode) {
+        continue;
+      }
+
       d.fireCooldown = Math.max(0, d.fireCooldown - dt);
 
       // Fuse spark anticipation glow for Kalburo Lantaka!
@@ -982,12 +1144,23 @@ export class DefenseManager {
         d.turretMuzzle.getWorldPosition(this.muzzleWorld);
         const blastPos = target.pos.clone();
         const blastRadius = 6.5;
-        const blastDmg = 240 * this.lantakaDmgMult;
+        const blastDmg = 240 * (d.ownerDmgMult ?? this.lantakaDmgMult);
 
         weaponSystem.spawnTracer(this.muzzleWorld, blastPos, 0xffaa2b);
         weaponSystem.spawnImpactSparks(blastPos, new THREE.Vector3(0, 1, 0), true);
         this.spawnSplinters(blastPos, 16);
         this.sfx.playBarricadeBreak();
+        this.onTurretFireEvent?.({
+          defId: d.id,
+          fromX: round2(this.muzzleWorld.x),
+          fromY: round2(this.muzzleWorld.y),
+          fromZ: round2(this.muzzleWorld.z),
+          toX: round2(blastPos.x),
+          toY: round2(blastPos.y),
+          toZ: round2(blastPos.z),
+          isLantaka: true,
+          blastRadius,
+        });
 
         const ringMat = new THREE.MeshBasicMaterial({
           color: 0xff8a1a,
@@ -1039,6 +1212,16 @@ export class DefenseManager {
         weaponSystem.spawnTracer(this.muzzleWorld, this.targetAimPos, 0x38d9ff);
         weaponSystem.spawnImpactSparks(this.targetAimPos, new THREE.Vector3(0, 1, 0), true);
         this.sfx.playTurretShot();
+        this.onTurretFireEvent?.({
+          defId: d.id,
+          fromX: round2(this.muzzleWorld.x),
+          fromY: round2(this.muzzleWorld.y),
+          fromZ: round2(this.muzzleWorld.z),
+          toX: round2(this.targetAimPos.x),
+          toY: round2(this.targetAimPos.y),
+          toZ: round2(this.targetAimPos.z),
+          isLantaka: false,
+        });
 
         const res = zombieManager.damageZombie(target.id, TURRET_DAMAGE, false);
         if (res.killed) {

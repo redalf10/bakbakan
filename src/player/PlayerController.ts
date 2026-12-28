@@ -200,10 +200,24 @@ export class PlayerController {
     return out.set(t.x, t.y + this.eyeOffsetFromCenter, t.z);
   }
 
+  public getYaw(): number {
+    this.tempEuler.setFromQuaternion(this.camera.quaternion, 'YXZ');
+    return this.tempEuler.y + Math.PI;
+  }
+
+  public getPitch(): number {
+    this.tempEuler.setFromQuaternion(this.camera.quaternion, 'YXZ');
+    return this.tempEuler.x - this.appliedRecoilKick;
+  }
+
   public reset(): void {
+    this.resetAt(0, 2.0, 0);
+  }
+
+  public resetAt(x: number, z: number, facingYaw = 0): void {
     const spawnY = 1.5 + this.capsuleHalfHeight + this.capsuleRadius + 0.08;
-    this.body.setNextKinematicTranslation({ x: 0, y: spawnY, z: 2.0 });
-    this.body.setTranslation({ x: 0, y: spawnY, z: 2.0 }, true);
+    this.body.setNextKinematicTranslation({ x, y: spawnY, z });
+    this.body.setTranslation({ x, y: spawnY, z }, true);
     this.horizVelocity.set(0, 0, 0);
     this.verticalVelocity = 0;
     this.coyoteTimer = 0;
@@ -213,7 +227,7 @@ export class PlayerController {
     this.cameraPitchKick = 0;
     this.appliedRecoilKick = 0;
     this.keys.clear();
-    this.camera.rotation.set(0, 0, 0, 'YXZ');
+    this.camera.rotation.set(0, facingYaw, 0, 'YXZ');
     this.syncCameraToBody(0);
   }
 

@@ -1,9 +1,50 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { ZombieVariant } from '../types.ts';
+import {
+  BOSS_SKILL_CODES,
+  ZOMBIE_VARIANT_CODES,
+  round2,
+  type NetBossHudInfo,
+  type NetZombieTuple,
+} from '../net/protocol.ts';
 import { ARENA_HALF, type Arena } from '../world/Arena.ts';
 import type { DefenseManager } from '../defenses/DefenseManager.ts';
 import type { SoundFX } from '../audio/SoundFX.ts';
+
+export interface PlayerTarget {
+  id: string;
+  footPos: THREE.Vector3;
+  alive: boolean;
+}
+
+export interface ZombieRemoteCallbacks {
+  onRequestDamage: (zId: number, amount: number, isHeadshot: boolean) => void;
+  onRequestCc: (zId: number, stun?: number, kbX?: number, kbZ?: number, kbStr?: number) => void;
+}
+
+export interface ZombieFxPayload {
+  kind:
+    | 'shockwave'
+    | 'violet'
+    | 'gold'
+    | 'ember'
+    | 'smoke'
+    | 'balut_splat'
+    | 'balut_proj'
+    | 'shadow_proj'
+    | 'boulder_proj'
+    | 'bolt_proj';
+  x: number;
+  y: number;
+  z: number;
+  vx?: number;
+  vy?: number;
+  vz?: number;
+  radius?: number;
+  color?: number;
+  count?: number;
+}
 
 interface ZombieStats {
   hp: number;
@@ -291,6 +332,15 @@ export class ZombieManager {
   private hitMeshesCache: THREE.Mesh[] = [];
   private hitMeshesDirty = true;
 
+  // Co-op networking state
+  private remoteGuestMode = false;
+  private remoteCallbacks: ZombieRemoteCallbacks | null = null;
+  private remoteBossInfo: NetBossHudInfo | null = null;
+  private coopPlayerCount = 1;
+  private fxEmitter: ((fx: ZombieFxPayload) => void) | null = null;
+  private readonly remoteTargets = new Map<number, { x: number; y: number; z: number; yaw: number }>();
+  private readonly tmpTargetPos = new THREE.Vector3();
+
   // Shared geometries for low allocation overhead
   private readonly torsoGeo = new THREE.BoxGeometry(0.68, 0.78, 0.36);
   private readonly headGeo = new THREE.BoxGeometry(0.46, 0.46, 0.46);
@@ -371,7 +421,27 @@ export class ZombieManager {
     this.loadZombieModels();
   }
 
+  public setCoopPlayerCount(count: number): void {
+    this.coopPlayerCount = Math.max(1, Math.min(5, count));
+  }
+
+  public setFxEmitter(emitter: ((fx: ZombieFxPayload) => void) | null): void {
+    this.fxEmitter = emitter;
+  }
+
+  public setRemoteGuestMode(enabled: boolean, callbacks: ZombieRemoteCallbacks | null = null): void {
+    this.remoteGuestMode = enabled;
+    this.remoteCallbacks = callbacks;
+    if (!enabled) {
+      this.remoteBossInfo = null;
+      this.remoteTargets.clear();
+    }
+  }
+
   public getActiveBossInfo(): ActiveBossInfo | null {
+    if (this.remoteGuestMode) {
+      return this.remoteBossInfo;
+    }
     const boss = this.zombies.find(
       (z) =>
         (z.variant === ZombieVariant.BOSS ||
@@ -876,20 +946,26 @@ export class ZombieManager {
     const isAswangWave = bossCycleIdx === 0;
     const isKapreWave = bossCycleIdx === 1;
     const isTikbalangWave = bossCycleIdx === 2;
-    const totalCount = isBossWave ? 10 : 8 + (wave - 1) * 4;
-    const tankCount = isBossWave ? 1 : wave >= 3 ? Math.min(8, Math.floor((wave - 1) / 2)) : 0;
+    const baseTotal = isBossWave ? 10 : 8 + (wave - 1) * 4;
+    const countScale = 1 + (this.coopPlayerCount - 1) * 0.4;
+    const totalCount = Math.round(baseTotal * countScale);
+    const tankCount = isBossWave
+      ? Math.min(3, 1 + Math.floor((this.coopPlayerCount - 1) / 2))
+      : wave >= 3
+        ? Math.min(12, Math.floor((wave - 1) / 2 * countScale))
+        : 0;
     const runnerCount = isBossWave
-      ? 3
+      ? Math.round(3 * countScale)
       : wave >= 2
-        ? Math.min(Math.floor(totalCount * 0.34), Math.floor(2 + (wave - 2) * 2.0))
+        ? Math.min(Math.floor(totalCount * 0.34), Math.floor((2 + (wave - 2) * 2.0) * countScale))
         : 0;
     const rangedCount = isBossWave
-      ? 2
+      ? Math.round(2 * countScale)
       : wave >= 2
-        ? Math.min(Math.floor(totalCount * 0.25), Math.max(1, Math.floor(1 + (wave - 2) * 1.2)))
+        ? Math.min(Math.floor(totalCount * 0.25), Math.max(1, Math.floor((1 + (wave - 2) * 1.2) * countScale)))
         : 1;
     const standardCount = Math.max(1, totalCount - tankCount - runnerCount - rangedCount);
-    const hpMult = 1 + (wave - 1) * 0.16;
+    const hpMult = (1 + (wave - 1) * 0.16) * (1 + (this.coopPlayerCount - 1) * 0.32);
 
     const batch: ZombieVariant[] = [];
     for (let i = 0; i < standardCount; i++) batch.push(ZombieVariant.STANDARD);
@@ -932,11 +1008,12 @@ export class ZombieManager {
     hpMult: number,
     gateIdx: number,
     slotAtGate: number,
+    explicit?: { id: number; x: number; y: number; z: number; maxHp: number },
   ): void {
     const stats = VARIANT_STATS[variant];
-    const id = this.nextId++;
+    const id = explicit ? explicit.id : this.nextId++;
 
-    const gate = this.arena.spawnGates[gateIdx];
+    const gate = this.arena.spawnGates[gateIdx % this.arena.spawnGates.length];
 
     // Fan formation in front of each spawn gate so simultaneous zombies don't stack on top of each other
     const perRow = 4;
@@ -947,11 +1024,16 @@ export class ZombieManager {
     const perpX = -gate.facing.z;
     const perpZ = gate.facing.x;
     const lim = ARENA_HALF - 1.6;
-    const sx = Math.max(-lim, Math.min(lim, gate.position.x + gate.facing.x * forwardOffset + perpX * lateralOffset));
-    const sz = Math.max(-lim, Math.min(lim, gate.position.z + gate.facing.z * forwardOffset + perpZ * lateralOffset));
+    const sx = explicit
+      ? explicit.x
+      : Math.max(-lim, Math.min(lim, gate.position.x + gate.facing.x * forwardOffset + perpX * lateralOffset));
+    const sz = explicit
+      ? explicit.z
+      : Math.max(-lim, Math.min(lim, gate.position.z + gate.facing.z * forwardOffset + perpZ * lateralOffset));
+    const sy = explicit ? explicit.y : 0;
 
     const root = new THREE.Group();
-    root.position.set(sx, 0, sz);
+    root.position.set(sx, sy, sz);
 
     let visualRoot: THREE.Group;
     let bodyPivot: THREE.Object3D;
@@ -1107,14 +1189,16 @@ export class ZombieManager {
     hpBarGroup.add(hpBg, hpBarFill);
     root.add(hpBarGroup);
 
-    // Scale HP smoothly with the wave (Aswang W15=2400; Kapre W30=4200; Tikbalang W45=5600...)
-    const maxHp =
-      variant === ZombieVariant.TIKBALANG_BOSS
-        ? Math.round(stats.hp * (1 + Math.max(0, hpMult - 8.04) * 0.25))
+    // Scale HP smoothly with the wave & player count (Aswang W15=2400; Kapre W30=4200; Tikbalang W45=5600...)
+    const bossCoopMult = 1 + (this.coopPlayerCount - 1) * 0.55;
+    const maxHp = explicit
+      ? explicit.maxHp
+      : variant === ZombieVariant.TIKBALANG_BOSS
+        ? Math.round(stats.hp * (1 + Math.max(0, hpMult - 8.04) * 0.25) * bossCoopMult)
         : variant === ZombieVariant.KAPRE_BOSS
-          ? Math.round(stats.hp * (1 + Math.max(0, hpMult - 5.64) * 0.25))
+          ? Math.round(stats.hp * (1 + Math.max(0, hpMult - 5.64) * 0.25) * bossCoopMult)
           : variant === ZombieVariant.BOSS
-            ? Math.round(stats.hp * (1 + Math.max(0, hpMult - 3.24) * 0.25))
+            ? Math.round(stats.hp * (1 + Math.max(0, hpMult - 3.24) * 0.25) * bossCoopMult)
             : Math.round(stats.hp * hpMult);
 
     this.group.add(root);
@@ -1158,7 +1242,7 @@ export class ZombieManager {
       hpBarMat,
       hp: maxHp,
       maxHp,
-      pos: new THREE.Vector3(sx, 0, sz),
+      pos: new THREE.Vector3(sx, sy, sz),
       vel: new THREE.Vector3(),
       radius: stats.radius,
       walkPhase: Math.random() * Math.PI * 2,
@@ -1177,6 +1261,9 @@ export class ZombieManager {
   public stunZombie(id: number, duration: number): void {
     const z = this.zombies.find((item) => item.id === id && !item.dying);
     if (!z) return;
+    if (this.remoteGuestMode) {
+      this.remoteCallbacks?.onRequestCc(id, duration);
+    }
     // Bosses still get snapped cleanly, slightly shorter duration than regular horde
     const isBoss =
       z.variant === ZombieVariant.BOSS ||
@@ -1197,6 +1284,10 @@ export class ZombieManager {
   public applyKnockback(id: number, dir: THREE.Vector3, strength: number): void {
     const z = this.zombies.find((item) => item.id === id && !item.dying);
     if (!z) return;
+    if (this.remoteGuestMode) {
+      this.remoteCallbacks?.onRequestCc(id, undefined, dir.x, dir.z, strength);
+      return;
+    }
     const isBoss =
       z.variant === ZombieVariant.BOSS ||
       z.variant === ZombieVariant.KAPRE_BOSS ||
@@ -1209,6 +1300,23 @@ export class ZombieManager {
   public damageZombie(id: number, amount: number, isHeadshot = false): ZombieDamageResult {
     const z = this.zombies.find((item) => item.id === id && !item.dying);
     if (!z) return { hit: false, killed: false, cashDrop: 0 };
+
+    // On a multiplayer guest, predict flash/HP visually and let host confirm kills & cash
+    if (this.remoteGuestMode) {
+      this.remoteCallbacks?.onRequestDamage(id, amount, isHeadshot);
+      z.flashTimer = 0.11;
+      for (const mat of z.flashMaterials) {
+        mat.emissive.setHex(0xff1e1e);
+        mat.emissiveIntensity = 1.65;
+      }
+      const predHp = Math.max(0, z.hp - amount);
+      const ratio = Math.max(0, predHp / Math.max(1, z.maxHp));
+      z.hpBarGroup.visible = true;
+      z.hpBarFill.scale.x = Math.max(0.01, ratio);
+      z.hpBarFill.position.x = -(1 - ratio) * 0.43;
+      z.hpBarMat.color.setHex(ratio > 0.5 ? 0x38e27d : ratio > 0.25 ? 0xf5b942 : 0xff4d57);
+      return { hit: true, killed: false, cashDrop: 0 };
+    }
 
     z.hp -= amount;
     z.flashTimer = 0.11;
@@ -1238,6 +1346,18 @@ export class ZombieManager {
     }
 
     return { hit: true, killed: false, cashDrop: 0 };
+  }
+
+  public triggerRemoteKill(id: number): void {
+    const z = this.zombies.find((item) => item.id === id && !item.dying);
+    if (!z) return;
+    z.dying = true;
+    z.deathTimer = 0.9;
+    z.hp = 0;
+    z.hpBarGroup.visible = false;
+    this.hitMeshesDirty = true;
+    this.sfx.playZombieDeath();
+    this.spawnCashDropEffect(z.pos, z.stats.height * 0.6);
   }
 
   private spawnCashDropEffect(pos: THREE.Vector3, height: number): void {
@@ -1311,9 +1431,19 @@ export class ZombieManager {
       damage: z.stats.damage,
       life: 3.2,
     });
+    this.fxEmitter?.({
+      kind: 'balut_proj',
+      x: round2(start.x),
+      y: round2(start.y),
+      z: round2(start.z),
+      vx: round2(vel.x),
+      vy: round2(vel.y),
+      vz: round2(vel.z),
+    });
   }
 
   private spawnBalutSplat(pos: THREE.Vector3): void {
+    this.fxEmitter?.({ kind: 'balut_splat', x: round2(pos.x), y: round2(pos.y), z: round2(pos.z) });
     for (let i = 0; i < 8; i++) {
       const mat = i % 2 === 0 ? this.splatYolkMat : this.splatShellMat;
       const mesh = new THREE.Mesh(this.splatGeo, mat);
@@ -1331,6 +1461,7 @@ export class ZombieManager {
   }
 
   private spawnVioletBurst(pos: THREE.Vector3, count = 14): void {
+    this.fxEmitter?.({ kind: 'violet', x: round2(pos.x), y: round2(pos.y), z: round2(pos.z), count });
     for (let i = 0; i < count; i++) {
       const mesh = new THREE.Mesh(this.splatGeo, this.splatVioletMat);
       mesh.position.copy(pos);
@@ -1345,6 +1476,7 @@ export class ZombieManager {
   }
 
   private spawnGoldSparkBurst(pos: THREE.Vector3, count = 16): void {
+    this.fxEmitter?.({ kind: 'gold', x: round2(pos.x), y: round2(pos.y), z: round2(pos.z), count });
     for (let i = 0; i < count; i++) {
       const mat = i % 3 === 0 ? this.splatShellMat : this.splatGoldMat;
       const mesh = new THREE.Mesh(this.splatGeo, mat);
@@ -1373,6 +1505,15 @@ export class ZombieManager {
       mesh.rotation.y = yaw;
       this.group.add(mesh);
       this.lightningBolts.push({ mesh, pos: origin.clone(), vel, damage: 20, life: 2.2 });
+      this.fxEmitter?.({
+        kind: 'bolt_proj',
+        x: round2(origin.x),
+        y: round2(origin.y),
+        z: round2(origin.z),
+        vx: round2(vel.x),
+        vy: round2(vel.y),
+        vz: round2(vel.z),
+      });
     }
     this.spawnGoldSparkBurst(origin, 14);
   }
@@ -1392,6 +1533,7 @@ export class ZombieManager {
   }
 
   private spawnEmberRockBurst(pos: THREE.Vector3, count = 18): void {
+    this.fxEmitter?.({ kind: 'ember', x: round2(pos.x), y: round2(pos.y), z: round2(pos.z), count });
     for (let i = 0; i < count; i++) {
       const mat = i % 2 === 0 ? this.splatEmberMat : this.splatRockMat;
       const mesh = new THREE.Mesh(this.splatGeo, mat);
@@ -1445,6 +1587,15 @@ export class ZombieManager {
       mesh.position.copy(origin);
       this.group.add(mesh);
       this.boulderProjectiles.push({ mesh, pos: origin.clone(), vel, damage: 22, life: 3.6 });
+      this.fxEmitter?.({
+        kind: 'boulder_proj',
+        x: round2(origin.x),
+        y: round2(origin.y),
+        z: round2(origin.z),
+        vx: round2(vel.x),
+        vy: round2(vel.y),
+        vz: round2(vel.z),
+      });
     }
     this.spawnEmberRockBurst(origin, 12);
   }
@@ -1479,6 +1630,14 @@ export class ZombieManager {
   }
 
   private spawnShockwaveRing(pos: THREE.Vector3, maxRadius: number, color = 0xc84bff): void {
+    this.fxEmitter?.({
+      kind: 'shockwave',
+      x: round2(pos.x),
+      y: round2(pos.y),
+      z: round2(pos.z),
+      radius: round2(maxRadius),
+      color,
+    });
     const mat = new THREE.MeshBasicMaterial({
       color,
       transparent: true,
@@ -1509,6 +1668,15 @@ export class ZombieManager {
       mesh.position.copy(origin);
       this.group.add(mesh);
       this.shadowOrbs.push({ mesh, pos: origin.clone(), vel, damage: 14, life: 3.0 });
+      this.fxEmitter?.({
+        kind: 'shadow_proj',
+        x: round2(origin.x),
+        y: round2(origin.y),
+        z: round2(origin.z),
+        vx: round2(vel.x),
+        vy: round2(vel.y),
+        vz: round2(vel.z),
+      });
     }
     this.spawnVioletBurst(origin, 10);
   }
@@ -1532,11 +1700,326 @@ export class ZombieManager {
     }
   }
 
+  public spawnRemoteFx(fx: ZombieFxPayload): void {
+    const savedEmitter = this.fxEmitter;
+    this.fxEmitter = null;
+    try {
+      const p = new THREE.Vector3(fx.x, fx.y, fx.z);
+      switch (fx.kind) {
+        case 'shockwave':
+          this.spawnShockwaveRing(p, fx.radius ?? 4.5, fx.color ?? 0xc84bff);
+          break;
+        case 'violet':
+          this.spawnVioletBurst(p, fx.count ?? 10);
+          break;
+        case 'gold':
+          this.spawnGoldSparkBurst(p, fx.count ?? 12);
+          break;
+        case 'ember':
+          this.spawnEmberRockBurst(p, fx.count ?? 12);
+          break;
+        case 'smoke':
+          this.spawnSmokePuff(p, 1.4, 0.45, fx.color ?? 0xcbc8c2, 1.4, 2.2, 1.1);
+          break;
+        case 'balut_splat':
+          this.spawnBalutSplat(p);
+          break;
+        case 'balut_proj': {
+          const mesh = this.balutEggTemplate
+            ? this.balutEggTemplate.clone(true)
+            : new THREE.Mesh(this.fallbackEggGeo, this.fallbackEggMat);
+          if (this.balutEggTemplate) mesh.scale.setScalar(1.05);
+          mesh.position.copy(p);
+          this.group.add(mesh);
+          this.balutProjectiles.push({
+            mesh,
+            pos: p,
+            vel: new THREE.Vector3(fx.vx ?? 0, fx.vy ?? 0, fx.vz ?? 0),
+            damage: 0,
+            life: 3.2,
+          });
+          break;
+        }
+        case 'shadow_proj': {
+          const mesh = new THREE.Mesh(this.shadowOrbGeo, this.shadowOrbMat);
+          mesh.position.copy(p);
+          this.group.add(mesh);
+          this.shadowOrbs.push({
+            mesh,
+            pos: p,
+            vel: new THREE.Vector3(fx.vx ?? 0, fx.vy ?? 0, fx.vz ?? 0),
+            damage: 0,
+            life: 3.0,
+          });
+          break;
+        }
+        case 'boulder_proj': {
+          const mesh = new THREE.Mesh(this.boulderGeo, this.boulderMat);
+          mesh.position.copy(p);
+          this.group.add(mesh);
+          this.boulderProjectiles.push({
+            mesh,
+            pos: p,
+            vel: new THREE.Vector3(fx.vx ?? 0, fx.vy ?? 0, fx.vz ?? 0),
+            damage: 0,
+            life: 3.6,
+          });
+          break;
+        }
+        case 'bolt_proj': {
+          const vel = new THREE.Vector3(fx.vx ?? 0, fx.vy ?? 0, fx.vz ?? 0);
+          const mesh = new THREE.Mesh(this.lightningBoltGeo, this.lightningBoltMat);
+          mesh.position.copy(p);
+          mesh.rotation.y = Math.atan2(vel.x, vel.z);
+          this.group.add(mesh);
+          this.lightningBolts.push({ mesh, pos: p, vel, damage: 0, life: 2.2 });
+          break;
+        }
+      }
+    } finally {
+      this.fxEmitter = savedEmitter;
+    }
+  }
+
+  public exportNetSnapshots(): NetZombieTuple[] {
+    const out: NetZombieTuple[] = [];
+    for (let i = 0; i < this.zombies.length; i++) {
+      const z = this.zombies[i];
+      const vCode = Math.max(0, ZOMBIE_VARIANT_CODES.indexOf(z.variant));
+      const sCode = Math.max(0, BOSS_SKILL_CODES.indexOf(z.bossSkillState));
+      let flags = 0;
+      if (z.dying) flags |= 1;
+      if (z.stunTimer > 0) flags |= 2;
+      if (z.swingTimer > 0) flags |= 4;
+      if (z.flashTimer > 0) flags |= 8;
+      out.push([
+        z.id,
+        vCode,
+        round2(z.root.position.x),
+        round2(z.root.position.y),
+        round2(z.root.position.z),
+        round2(z.root.rotation.y),
+        Math.max(0, Math.round(z.hp)),
+        z.maxHp,
+        flags,
+        round2(z.walkPhase),
+        sCode,
+      ]);
+    }
+    return out;
+  }
+
+  public applyNetSnapshots(tuples: NetZombieTuple[], bossInfo: NetBossHudInfo | null): void {
+    this.remoteBossInfo = bossInfo;
+    const seen = new Set<number>();
+    let added = false;
+
+    for (let i = 0; i < tuples.length; i++) {
+      const [id, vCode, x, y, zPos, yaw, hp, maxHp, flags, walkPhase, sCode] = tuples[i];
+      seen.add(id);
+      let z = this.zombies.find((item) => item.id === id);
+      if (!z) {
+        const variant = ZOMBIE_VARIANT_CODES[vCode] ?? ZombieVariant.STANDARD;
+        this.spawnZombie(variant, 1, 0, 0, { id, x, y, z: zPos, maxHp });
+        z = this.zombies[this.zombies.length - 1];
+        z.root.rotation.y = yaw;
+        added = true;
+      }
+
+      this.remoteTargets.set(id, { x, y, z: zPos, yaw });
+      z.hp = hp;
+      z.maxHp = maxHp;
+      z.walkPhase = walkPhase;
+      z.bossSkillState = BOSS_SKILL_CODES[sCode] ?? 'NONE';
+
+      const isDying = (flags & 1) !== 0;
+      const isStunned = (flags & 2) !== 0;
+      const isSwinging = (flags & 4) !== 0;
+      const isFlashing = (flags & 8) !== 0;
+
+      if (isDying && !z.dying) {
+        z.dying = true;
+        z.deathTimer = 0.9;
+        z.hpBarGroup.visible = false;
+        this.hitMeshesDirty = true;
+        this.spawnCashDropEffect(z.pos, z.stats.height * 0.6);
+      }
+
+      if (!z.dying && hp < maxHp) {
+        const ratio = Math.max(0, hp / Math.max(1, maxHp));
+        z.hpBarGroup.visible = true;
+        z.hpBarFill.scale.x = Math.max(0.01, ratio);
+        z.hpBarFill.position.x = -(1 - ratio) * 0.43;
+        z.hpBarMat.color.setHex(ratio > 0.5 ? 0x38e27d : ratio > 0.25 ? 0xf5b942 : 0xff4d57);
+      }
+
+      z.stunTimer = isStunned ? Math.max(z.stunTimer, 0.25) : 0;
+      if (isStunned && !z.stunRing) {
+        const ring = new THREE.Mesh(this.stunRingGeo, this.stunRingMat);
+        ring.rotation.x = Math.PI / 2;
+        ring.position.y = z.stats.height + 0.18;
+        z.root.add(ring);
+        z.stunRing = ring;
+      }
+      if (z.stunRing) z.stunRing.visible = isStunned;
+
+      if (isSwinging && z.swingTimer <= 0.05) {
+        z.swingTimer = 0.28;
+      }
+      if (isFlashing && z.flashTimer <= 0.02) {
+        z.flashTimer = 0.11;
+        for (const mat of z.flashMaterials) {
+          mat.emissive.setHex(0xff1e1e);
+          mat.emissiveIntensity = 1.65;
+        }
+      }
+    }
+
+    for (let i = this.zombies.length - 1; i >= 0; i--) {
+      const z = this.zombies[i];
+      if (!seen.has(z.id)) {
+        this.remoteTargets.delete(z.id);
+        this.disposeZombie(z);
+        this.zombies.splice(i, 1);
+        added = true;
+      }
+    }
+
+    if (added) {
+      this.hitMeshesDirty = true;
+    }
+  }
+
+  public updateRemoteVisuals(dt: number, cameraPos: THREE.Vector3): void {
+    // Advance visual-only projectiles & particles
+    this.updateProjectiles(dt, [], null, () => undefined);
+
+    // Cash drops
+    for (let i = this.cashDrops.length - 1; i >= 0; i--) {
+      const c = this.cashDrops[i];
+      c.life -= dt;
+      if (c.life <= 0) {
+        this.group.remove(c.mesh);
+        this.cashDrops.splice(i, 1);
+      } else {
+        c.velY -= 7.5 * dt;
+        c.mesh.position.y += c.velY * dt;
+        c.mesh.rotation.y += dt * 7.5;
+        c.mesh.scale.setScalar(Math.min(1, c.life / (c.maxLife * 0.35)));
+      }
+    }
+
+    const posBlend = Math.min(1, dt * 15);
+    const rotBlend = Math.min(1, dt * 14);
+    for (let i = this.zombies.length - 1; i >= 0; i--) {
+      const z = this.zombies[i];
+      if (z.flashTimer > 0) {
+        z.flashTimer -= dt;
+        if (z.flashTimer <= 0) {
+          for (let m = 0; m < z.flashMaterials.length; m++) {
+            z.flashMaterials[m].emissive.setHex(z.baseEmissiveColors[m]);
+            z.flashMaterials[m].emissiveIntensity = z.baseEmissiveIntensities[m];
+          }
+        }
+      }
+
+      if (z.dying) {
+        z.deathTimer -= dt;
+        const fallProgress = Math.min(1, (0.9 - z.deathTimer) / 0.32);
+        z.bodyPivot.rotation.x = -fallProgress * (Math.PI / 2);
+        if (z.wingL && z.wingR) {
+          z.wingL.rotation.y = fallProgress * 0.95;
+          z.wingR.rotation.y = -fallProgress * 0.95;
+        }
+        if (z.bossAuraGroup) z.bossAuraGroup.visible = false;
+        if (z.deathTimer < 0.35) z.root.position.y -= dt * 1.6;
+        continue;
+      }
+
+      const tgt = this.remoteTargets.get(z.id);
+      if (tgt) {
+        z.pos.x += (tgt.x - z.pos.x) * posBlend;
+        z.pos.y += (tgt.y - z.pos.y) * posBlend;
+        z.pos.z += (tgt.z - z.pos.z) * posBlend;
+        z.root.position.copy(z.pos);
+        z.root.rotation.y = this.lerpAngle(z.root.rotation.y, tgt.yaw, rotBlend);
+      }
+
+      if (z.hpBarGroup.visible) {
+        z.hpBarGroup.lookAt(cameraPos);
+      }
+      z.swingTimer = Math.max(0, z.swingTimer - dt);
+
+      if (z.stunTimer > 0 && z.stunRing) {
+        z.stunRing.rotation.z += dt * 7.5;
+        z.bodyPivot.rotation.z = Math.sin(performance.now() * 0.018) * 0.08;
+        continue;
+      }
+
+      const legSwing = Math.sin(z.walkPhase) * (
+        z.variant === ZombieVariant.RUNNER ? 0.85 : z.variant === ZombieVariant.TANK ? 0.44 : 0.56
+      );
+      z.leftLeg.rotation.x = legSwing;
+      z.rightLeg.rotation.x = -legSwing;
+      z.bodyPivot.position.y = Math.abs(Math.sin(z.walkPhase)) * 0.06;
+
+      if (z.variant === ZombieVariant.BOSS) {
+        z.wingPhase += dt * (z.bossSkillState === 'NONE' ? 5.2 : 11.5);
+        if (z.bossAuraGroup) z.bossAuraGroup.rotation.y += dt * 1.85;
+        if (z.wingL && z.wingR) {
+          const flap = Math.sin(z.wingPhase) * 0.45;
+          z.wingL.rotation.y = flap;
+          z.wingR.rotation.y = -flap;
+        }
+      } else if (z.variant === ZombieVariant.KAPRE_BOSS) {
+        if (z.bossAuraGroup) z.bossAuraGroup.rotation.y += dt * 1.4;
+        z.cigarSmokeTimer -= dt;
+        if (z.cigarSmokeTimer <= 0 && z.cigarTip) {
+          z.cigarSmokeTimer = 0.22;
+          z.cigarTip.getWorldPosition(this.tmpVec);
+          this.spawnSmokePuff(this.tmpVec, 0.68, 0.48, 0xd8dadf, 1.8, 1.6, 1.1);
+        }
+      } else if (z.variant === ZombieVariant.TIKBALANG_BOSS) {
+        if (z.bossAuraGroup) z.bossAuraGroup.rotation.y += dt * 3.1;
+      }
+
+      if (z.swingTimer > 0) {
+        const swipe = Math.sin((z.swingTimer / 0.28) * Math.PI);
+        z.leftArm.rotation.x = -Math.PI / 2 - swipe * 0.75;
+        z.rightArm.rotation.x = -Math.PI / 2 - swipe * 0.75;
+      } else if (!z.usingGltfModel || z.variant === ZombieVariant.STANDARD) {
+        const wave = Math.sin(z.walkPhase * 0.9) * 0.18;
+        z.leftArm.rotation.x = -Math.PI / 2 + 0.24 + wave;
+        z.rightArm.rotation.x = -Math.PI / 2 + 0.18 - wave;
+      }
+    }
+  }
+
+  private findClosestLivingTarget(
+    origin: THREE.Vector3,
+    targets: PlayerTarget[],
+  ): PlayerTarget | null {
+    let best: PlayerTarget | null = null;
+    let bestSq = Infinity;
+    for (let i = 0; i < targets.length; i++) {
+      const t = targets[i];
+      if (!t.alive) continue;
+      const dx = t.footPos.x - origin.x;
+      const dz = t.footPos.z - origin.z;
+      const dSq = dx * dx + dz * dz;
+      if (dSq < bestSq) {
+        bestSq = dSq;
+        best = t;
+      }
+    }
+    return best;
+  }
+
   private updateProjectiles(
     dt: number,
-    playerFootPos: THREE.Vector3,
-    defenseManager: DefenseManager,
-    onDamagePlayer: (amount: number) => void,
+    playerTargets: PlayerTarget[],
+    defenseManager: DefenseManager | null,
+    onDamagePlayer: (amount: number, targetId: string) => void,
   ): void {
     const gravity = 11.5;
 
@@ -1549,10 +2032,15 @@ export class ZombieManager {
       o.mesh.scale.setScalar(pulse);
 
       let hit = false;
-      const horiz = Math.hypot(o.pos.x - playerFootPos.x, o.pos.z - playerFootPos.z);
-      if (horiz < 0.85 && o.pos.y >= playerFootPos.y && o.pos.y <= playerFootPos.y + 2.0) {
-        onDamagePlayer(o.damage);
-        hit = true;
+      for (let ti = 0; ti < playerTargets.length; ti++) {
+        const t = playerTargets[ti];
+        if (!t.alive) continue;
+        const horiz = Math.hypot(o.pos.x - t.footPos.x, o.pos.z - t.footPos.z);
+        if (horiz < 0.85 && o.pos.y >= t.footPos.y && o.pos.y <= t.footPos.y + 2.0) {
+          onDamagePlayer(o.damage, t.id);
+          hit = true;
+          break;
+        }
       }
       if (!hit && (Math.abs(o.pos.x) > ARENA_HALF - 0.8 || Math.abs(o.pos.z) > ARENA_HALF - 0.8)) hit = true;
       if (!hit) {
@@ -1564,7 +2052,7 @@ export class ZombieManager {
           }
         }
       }
-      if (!hit) {
+      if (!hit && defenseManager) {
         const hitDef = defenseManager.findBlockingDefense(o.pos, this.tmpVec.copy(o.vel).normalize(), 0.5);
         if (hitDef) {
           defenseManager.damageDefense(hitDef.id, o.damage);
@@ -1572,7 +2060,7 @@ export class ZombieManager {
         }
       }
       if (hit || o.life <= 0) {
-        if (hit) this.spawnVioletBurst(o.pos, 7);
+        if (hit && !this.remoteGuestMode) this.spawnVioletBurst(o.pos, 7);
         this.group.remove(o.mesh);
         this.shadowOrbs.splice(i, 1);
       }
@@ -1603,13 +2091,18 @@ export class ZombieManager {
 
       let impacted = false;
 
-      // Hit player torso/head capsule check
-      const dx = p.pos.x - playerFootPos.x;
-      const dz = p.pos.z - playerFootPos.z;
-      const horiz = Math.hypot(dx, dz);
-      if (horiz < 0.78 && p.pos.y >= playerFootPos.y && p.pos.y <= playerFootPos.y + 1.95) {
-        onDamagePlayer(p.damage);
-        impacted = true;
+      // Hit any living player torso/head capsule check
+      for (let ti = 0; ti < playerTargets.length; ti++) {
+        const t = playerTargets[ti];
+        if (!t.alive) continue;
+        const dx = p.pos.x - t.footPos.x;
+        const dz = p.pos.z - t.footPos.z;
+        const horiz = Math.hypot(dx, dz);
+        if (horiz < 0.78 && p.pos.y >= t.footPos.y && p.pos.y <= t.footPos.y + 1.95) {
+          onDamagePlayer(p.damage, t.id);
+          impacted = true;
+          break;
+        }
       }
 
       // Hit arena floor / walls / obstacles
@@ -1633,7 +2126,7 @@ export class ZombieManager {
       }
 
       // Hit barricade / defense
-      if (!impacted) {
+      if (!impacted && defenseManager) {
         const hitDef = defenseManager.findBlockingDefense(
           p.pos,
           this.tmpVec.copy(p.vel).normalize(),
@@ -1646,7 +2139,7 @@ export class ZombieManager {
       }
 
       if (impacted || p.life <= 0) {
-        if (impacted) this.spawnBalutSplat(p.pos);
+        if (impacted && !this.remoteGuestMode) this.spawnBalutSplat(p.pos);
         this.group.remove(p.mesh);
         this.balutProjectiles.splice(i, 1);
       }
@@ -1663,10 +2156,15 @@ export class ZombieManager {
       b.mesh.rotation.y += dt * 3.8;
 
       let hit = false;
-      const horiz = Math.hypot(b.pos.x - playerFootPos.x, b.pos.z - playerFootPos.z);
-      if (horiz < 1.05 && b.pos.y >= playerFootPos.y && b.pos.y <= playerFootPos.y + 2.1) {
-        onDamagePlayer(b.damage);
-        hit = true;
+      for (let ti = 0; ti < playerTargets.length; ti++) {
+        const t = playerTargets[ti];
+        if (!t.alive) continue;
+        const horiz = Math.hypot(b.pos.x - t.footPos.x, b.pos.z - t.footPos.z);
+        if (horiz < 1.05 && b.pos.y >= t.footPos.y && b.pos.y <= t.footPos.y + 2.1) {
+          onDamagePlayer(b.damage, t.id);
+          hit = true;
+          break;
+        }
       }
       if (!hit) {
         const groundY = this.arena.getGroundHeight(b.pos.x, b.pos.z);
@@ -1682,7 +2180,7 @@ export class ZombieManager {
           }
         }
       }
-      if (!hit) {
+      if (!hit && defenseManager) {
         const hitDef = defenseManager.findBlockingDefense(b.pos, this.tmpVec.copy(b.vel).normalize(), 0.65);
         if (hitDef) {
           defenseManager.damageDefense(hitDef.id, b.damage * 1.4);
@@ -1690,7 +2188,7 @@ export class ZombieManager {
         }
       }
       if (hit || b.life <= 0) {
-        if (hit) {
+        if (hit && !this.remoteGuestMode) {
           this.spawnEmberRockBurst(b.pos, 16);
           this.spawnSmokePuff(b.pos, 1.35, 0.45, 0xb6aca2, 1.4, 2.4, 0.85);
         }
@@ -1707,10 +2205,15 @@ export class ZombieManager {
       lb.mesh.position.copy(lb.pos);
 
       let hit = false;
-      const horiz = Math.hypot(lb.pos.x - playerFootPos.x, lb.pos.z - playerFootPos.z);
-      if (horiz < 0.85 && lb.pos.y >= playerFootPos.y && lb.pos.y <= playerFootPos.y + 2.05) {
-        onDamagePlayer(lb.damage);
-        hit = true;
+      for (let ti = 0; ti < playerTargets.length; ti++) {
+        const t = playerTargets[ti];
+        if (!t.alive) continue;
+        const horiz = Math.hypot(lb.pos.x - t.footPos.x, lb.pos.z - t.footPos.z);
+        if (horiz < 0.85 && lb.pos.y >= t.footPos.y && lb.pos.y <= t.footPos.y + 2.05) {
+          onDamagePlayer(lb.damage, t.id);
+          hit = true;
+          break;
+        }
       }
       if (!hit && (Math.abs(lb.pos.x) > ARENA_HALF - 0.8 || Math.abs(lb.pos.z) > ARENA_HALF - 0.8)) hit = true;
       if (!hit) {
@@ -1722,7 +2225,7 @@ export class ZombieManager {
           }
         }
       }
-      if (!hit) {
+      if (!hit && defenseManager) {
         const hitDef = defenseManager.findBlockingDefense(lb.pos, this.tmpVec.copy(lb.vel).normalize(), 0.55);
         if (hitDef) {
           defenseManager.damageDefense(hitDef.id, lb.damage * 1.25);
@@ -1730,7 +2233,7 @@ export class ZombieManager {
         }
       }
       if (hit || lb.life <= 0) {
-        if (hit) this.spawnGoldSparkBurst(lb.pos, 10);
+        if (hit && !this.remoteGuestMode) this.spawnGoldSparkBurst(lb.pos, 10);
         this.group.remove(lb.mesh);
         this.lightningBolts.splice(i, 1);
       }
@@ -1771,10 +2274,16 @@ export class ZombieManager {
     playerFootPos: THREE.Vector3,
     cameraPos: THREE.Vector3,
     defenseManager: DefenseManager,
-    onDamagePlayer: (amount: number) => void,
+    onDamagePlayer: (amount: number, targetId: string) => void,
+    coopTargets?: PlayerTarget[],
   ): void {
+    const targets: PlayerTarget[] =
+      coopTargets && coopTargets.length > 0
+        ? coopTargets
+        : [{ id: 'local', footPos: playerFootPos, alive: true }];
+
     // 0. Update flying thrown balut egg projectiles & splat particles
-    this.updateProjectiles(dt, playerFootPos, defenseManager, onDamagePlayer);
+    this.updateProjectiles(dt, targets, defenseManager, onDamagePlayer);
 
     // 1. Animate spinning floating cash popups
     for (let i = this.cashDrops.length - 1; i >= 0; i--) {
@@ -1793,10 +2302,6 @@ export class ZombieManager {
     }
 
     // 2. Update zombies
-    const playerOnPlatform =
-      this.arena.isInsideCentralPlatform(playerFootPos.x, playerFootPos.z, 0.2) ||
-      playerFootPos.y > 0.75;
-
     for (let i = this.zombies.length - 1; i >= 0; i--) {
       const z = this.zombies[i];
 
@@ -1872,14 +2377,23 @@ export class ZombieManager {
         continue;
       }
 
-      // Decide navigation goal (if player is on central deck and zombie is on ground, route via nearest ramp!)
-      this.tmpTarget.copy(playerFootPos);
+      // Target the nearest living player (in solo mode, that's always the local player!)
+      const activeTarget = this.findClosestLivingTarget(z.pos, targets);
+      if (!activeTarget) continue;
+      const targetPos = this.tmpTargetPos.copy(activeTarget.footPos);
+      const targetId = activeTarget.id;
+      const targetOnPlatform =
+        this.arena.isInsideCentralPlatform(targetPos.x, targetPos.z, 0.2) ||
+        targetPos.y > 0.75;
+
+      // Decide navigation goal (if target is on central deck and zombie is on ground, route via nearest ramp!)
+      this.tmpTarget.copy(targetPos);
       const zombieOnTopOrRamp =
         this.arena.isInsideCentralPlatform(z.pos.x, z.pos.z, 0.35) ||
         this.arena.isOnRamp(z.pos.x, z.pos.z, 0.55) ||
         z.pos.y > 0.55;
 
-      if (playerOnPlatform && !zombieOnTopOrRamp) {
+      if (targetOnPlatform && !zombieOnTopOrRamp) {
         let nearestRamp = this.arena.rampEntrances[0];
         let bestDistSq = Infinity;
         for (const r of this.arena.rampEntrances) {
@@ -1898,10 +2412,10 @@ export class ZombieManager {
       const navDist = this.tmpDir.length();
       if (navDist > 0.001) this.tmpDir.divideScalar(navDist);
 
-      // Direct distance to player (for melee damage)
-      const dxP = playerFootPos.x - z.pos.x;
-      const dyP = Math.abs(playerFootPos.y - z.pos.y);
-      const dzP = playerFootPos.z - z.pos.z;
+      // Direct distance to chosen target player (for melee damage)
+      const dxP = targetPos.x - z.pos.x;
+      const dyP = Math.abs(targetPos.y - z.pos.y);
+      const dzP = targetPos.z - z.pos.z;
       const distToPlayer = Math.hypot(dxP, dzP);
 
       // Check if a wooden barricade or turret blocks our path directly ahead
@@ -1960,13 +2474,16 @@ export class ZombieManager {
               defenseManager.damageDefense(hitDef.id, 65);
               this.spawnGoldSparkBurst(hitDef.position.clone().add(new THREE.Vector3(0, 0.8, 0)), 12);
             }
-            // Ram player once during rush!
-            const ramDist = Math.hypot(playerFootPos.x - z.pos.x, playerFootPos.z - z.pos.z);
-            if (z.bossSwoopTarget.x === 0 && ramDist <= 2.35 && Math.abs(playerFootPos.y - z.pos.y) < 2.2) {
-              z.bossSwoopTarget.x = 1;
-              onDamagePlayer(38);
-              this.spawnShockwaveRing(z.pos, 5.0, 0xffe04a);
-              this.spawnGoldSparkBurst(z.pos.clone().add(new THREE.Vector3(0, 1.2, 0)), 22);
+            // Ram any living player once during rush!
+            for (const pt of targets) {
+              if (!pt.alive || z.bossSwoopTarget.x !== 0) continue;
+              const ramDist = Math.hypot(pt.footPos.x - z.pos.x, pt.footPos.z - z.pos.z);
+              if (ramDist <= 2.35 && Math.abs(pt.footPos.y - z.pos.y) < 2.2) {
+                z.bossSwoopTarget.x = 1;
+                onDamagePlayer(38, pt.id);
+                this.spawnShockwaveRing(z.pos, 5.0, 0xffe04a);
+                this.spawnGoldSparkBurst(z.pos.clone().add(new THREE.Vector3(0, 1.2, 0)), 22);
+              }
             }
             const lim = ARENA_HALF - 1.5;
             const hitWall = Math.abs(z.pos.x) >= lim || Math.abs(z.pos.z) >= lim;
@@ -1984,7 +2501,7 @@ export class ZombieManager {
             z.leftArm.rotation.x = -1.75;
             z.rightArm.rotation.x = -1.75;
             if (z.bossSkillTimer <= 0) {
-              this.spawnTikbalangLightningVolley(z, playerFootPos);
+              this.spawnTikbalangLightningVolley(z, targetPos);
               z.bossSkillState = 'NONE';
               z.bossSkillCooldown = 3.6;
             }
@@ -1998,9 +2515,12 @@ export class ZombieManager {
               this.spawnShockwaveRing(z.pos, 8.2, 0xffe04a);
               this.spawnShockwaveRing(z.pos, 5.2, 0xffa820);
               this.spawnGoldSparkBurst(z.pos.clone().add(new THREE.Vector3(0, 0.4, 0)), 26);
-              const qDist = Math.hypot(playerFootPos.x - z.pos.x, playerFootPos.z - z.pos.z);
-              if (qDist <= 8.2 && Math.abs(playerFootPos.y - z.pos.y) < 2.1) {
-                onDamagePlayer(28);
+              for (const pt of targets) {
+                if (!pt.alive) continue;
+                const qDist = Math.hypot(pt.footPos.x - z.pos.x, pt.footPos.z - z.pos.z);
+                if (qDist <= 8.2 && Math.abs(pt.footPos.y - z.pos.y) < 2.1) {
+                  onDamagePlayer(28, pt.id);
+                }
               }
               this.spawnTikbalangStampedeMinions(z);
               z.bossSkillState = 'NONE';
@@ -2076,9 +2596,9 @@ export class ZombieManager {
               z.bossSkillTimer = z.bossSwoopDuration;
               z.bossSwoopStart.copy(z.pos);
               z.bossSwoopTarget.set(
-                Math.max(-(ARENA_HALF - 4), Math.min(ARENA_HALF - 4, playerFootPos.x)),
-                this.arena.getGroundHeight(playerFootPos.x, playerFootPos.z),
-                Math.max(-(ARENA_HALF - 4), Math.min(ARENA_HALF - 4, playerFootPos.z)),
+                Math.max(-(ARENA_HALF - 4), Math.min(ARENA_HALF - 4, targetPos.x)),
+                this.arena.getGroundHeight(targetPos.x, targetPos.z),
+                Math.max(-(ARENA_HALF - 4), Math.min(ARENA_HALF - 4, targetPos.z)),
               );
             }
           } else if (z.bossSkillState === 'SLAM_DROP') {
@@ -2093,9 +2613,12 @@ export class ZombieManager {
               this.spawnShockwaveRing(z.pos, 7.2, 0xff6b1a);
               this.spawnEmberRockBurst(z.pos.clone().add(new THREE.Vector3(0, 0.35, 0)), 26);
               this.spawnSmokePuff(z.pos.clone().add(new THREE.Vector3(0, 0.6, 0)), 2.8, 0.48, 0x9c8b78, 1.5, 3.0, 1.4);
-              const landDist = Math.hypot(playerFootPos.x - z.pos.x, playerFootPos.z - z.pos.z);
-              if (landDist <= 7.2 && Math.abs(playerFootPos.y - z.pos.y) < 2.2) {
-                onDamagePlayer(30);
+              for (const pt of targets) {
+                if (!pt.alive) continue;
+                const landDist = Math.hypot(pt.footPos.x - z.pos.x, pt.footPos.z - z.pos.z);
+                if (landDist <= 7.2 && Math.abs(pt.footPos.y - z.pos.y) < 2.2) {
+                  onDamagePlayer(30, pt.id);
+                }
               }
               z.bossSkillState = 'NONE';
               z.bossSkillCooldown = 4.6;
@@ -2105,7 +2628,7 @@ export class ZombieManager {
             z.leftArm.rotation.x = -2.0;
             z.rightArm.rotation.x = -0.65;
             if (z.bossSkillTimer <= 0) {
-              this.spawnKapreBoulderBarrage(z, playerFootPos);
+              this.spawnKapreBoulderBarrage(z, targetPos);
               z.bossSkillState = 'NONE';
               z.bossSkillCooldown = 4.2;
             }
@@ -2173,9 +2696,9 @@ export class ZombieManager {
               z.bossSkillTimer = z.bossSwoopDuration;
               z.bossSwoopStart.copy(z.pos);
               z.bossSwoopTarget.set(
-                Math.max(-(ARENA_HALF - 4), Math.min(ARENA_HALF - 4, playerFootPos.x)),
-                this.arena.getGroundHeight(playerFootPos.x, playerFootPos.z),
-                Math.max(-(ARENA_HALF - 4), Math.min(ARENA_HALF - 4, playerFootPos.z)),
+                Math.max(-(ARENA_HALF - 4), Math.min(ARENA_HALF - 4, targetPos.x)),
+                this.arena.getGroundHeight(targetPos.x, targetPos.z),
+                Math.max(-(ARENA_HALF - 4), Math.min(ARENA_HALF - 4, targetPos.z)),
               );
             }
           } else if (z.bossSkillState === 'SWOOP_AIR') {
@@ -2192,9 +2715,12 @@ export class ZombieManager {
               // Massive landing shockwave!
               this.spawnShockwaveRing(z.pos, 5.4, 0xc84bff);
               this.spawnVioletBurst(z.pos.clone().add(new THREE.Vector3(0, 0.4, 0)), 18);
-              const landDist = Math.hypot(playerFootPos.x - z.pos.x, playerFootPos.z - z.pos.z);
-              if (landDist <= 5.4 && Math.abs(playerFootPos.y - z.pos.y) < 2.2) {
-                onDamagePlayer(24);
+              for (const pt of targets) {
+                if (!pt.alive) continue;
+                const landDist = Math.hypot(pt.footPos.x - z.pos.x, pt.footPos.z - z.pos.z);
+                if (landDist <= 5.4 && Math.abs(pt.footPos.y - z.pos.y) < 2.2) {
+                  onDamagePlayer(24, pt.id);
+                }
               }
               z.bossSkillState = 'NONE';
               z.bossSkillCooldown = 4.5;
@@ -2207,7 +2733,7 @@ export class ZombieManager {
               z.wingR.rotation.y = 0.75 - Math.sin(z.wingPhase) * 0.2;
             }
             if (z.bossSkillTimer <= 0) {
-              this.spawnShadowBarrage(z, playerFootPos);
+              this.spawnShadowBarrage(z, targetPos);
               z.bossSkillState = 'NONE';
               z.bossSkillCooldown = 4.2;
             }
@@ -2266,7 +2792,7 @@ export class ZombieManager {
           if (z.attackTimer <= 0) {
             z.attackTimer = z.stats.attackCooldown;
             z.swingTimer = 0.42;
-            this.spawnBalutProjectile(z, playerFootPos);
+            this.spawnBalutProjectile(z, targetPos);
           }
           if (distToPlayer < 6.5) {
             // Backpedal to maintain throwing range
@@ -2282,7 +2808,7 @@ export class ZombieManager {
         if (z.attackTimer <= 0) {
           z.attackTimer = z.stats.attackCooldown;
           z.swingTimer = 0.28;
-          onDamagePlayer(z.stats.damage);
+          onDamagePlayer(z.stats.damage, targetId);
         }
       } else if (blockingDefense) {
         // Barricades slow/block zombies and take zombie attacks!

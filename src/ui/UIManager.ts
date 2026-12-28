@@ -1,5 +1,16 @@
 import { DefenseType, GameState, PlayerCharacterId, ShopItemId, WeaponSlot } from '../types.ts';
 import type { HudSnapshot } from '../types.ts';
+import {
+  HERO_LABELS,
+  MAX_MP_PLAYERS,
+  SQUAD_COLORS,
+  type MpRoomState,
+  type MpRoomSummary,
+  type NetScoreboardEntry,
+  type SquadHudEntry,
+} from '../net/protocol.ts';
+import qrcode from 'qrcode-generator';
+import type { MpActiveTransport, MpConnectionStatus } from '../net/MultiplayerClient.ts';
 
 export type SlotTapTarget = 'SLOT1' | 'SLOT2' | 'SKILL' | 'BARRICADE' | 'TURRET' | 'SHOP';
 
@@ -14,6 +25,39 @@ export interface UIActions {
   onRestart: () => void;
   onInstallApp?: () => void;
   onSlotTap?: (slot: SlotTapTarget) => void;
+  onOpenMultiplayer?: () => void;
+  onCloseMultiplayer?: () => void;
+  onMpConnectServer?: (url: string) => void;
+  onMpSwitchTransport?: (mode: MpActiveTransport) => void;
+  onMpRefreshRooms?: () => void;
+  onMpCreateRoom?: (playerName: string) => void;
+  onMpJoinRoom?: (code: string, playerName: string) => void;
+  onMpLeaveRoom?: () => void;
+  onMpSelectHero?: (id: PlayerCharacterId) => void;
+  onMpRename?: (playerName: string) => void;
+  onMpToggleAutoSkip?: () => void;
+  onMpStartMatch?: () => void;
+  onMpRematch?: () => void;
+  onMpReturnMenu?: () => void;
+  onReviveHold?: (holding: boolean) => void;
+}
+
+const MP_HERO_IDS: readonly PlayerCharacterId[] = [
+  PlayerCharacterId.NANAY,
+  PlayerCharacterId.TAMBAY,
+  PlayerCharacterId.KATIPUNERO,
+  PlayerCharacterId.BATANG_KALYE,
+  PlayerCharacterId.MANGANGASO,
+  PlayerCharacterId.SOLDIER,
+];
+
+function escapeHtml(str: string): string {
+  return str
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
 }
 
 /**
@@ -97,6 +141,52 @@ export class UIManager {
   private goCashEl!: HTMLDivElement;
   private goAccEl!: HTMLDivElement;
   private goHsEl!: HTMLDivElement;
+  private goStatsSoloEl!: HTMLDivElement;
+  private goScoreboardWrapEl!: HTMLDivElement;
+  private goScoreboardBodyEl!: HTMLTableSectionElement;
+  private goRestartBtn!: HTMLButtonElement;
+  private goMenuBtn!: HTMLButtonElement;
+  private goGuestNoteEl!: HTMLDivElement;
+
+  // Multiplayer Lobby & Squad HUD elements
+  private mpOverlay!: HTMLDivElement;
+  private mpStatusEl!: HTMLDivElement;
+  private mpModeP2PBtn!: HTMLButtonElement;
+  private mpModeLanBtn!: HTMLButtonElement;
+  private mpP2pNoteEl!: HTMLDivElement;
+  private mpLanSectionEl!: HTMLDivElement;
+  private mpQrBoxEl!: HTMLButtonElement;
+  private mpQrModalEl!: HTMLDivElement;
+  private mpQrModalSvgEl!: HTMLDivElement;
+  private mpQrModalCodeEl!: HTMLDivElement;
+  private mpNameInput!: HTMLInputElement;
+  private mpServerRowEl!: HTMLDivElement;
+  private mpServerInput!: HTMLInputElement;
+  private mpBrowseView!: HTMLDivElement;
+  private mpRoomListEl!: HTMLDivElement;
+  private mpJoinCodeInput!: HTMLInputElement;
+  private mpLobbyView!: HTMLDivElement;
+  private mpRoomTitleEl!: HTMLDivElement;
+  private mpRoomCodeEl!: HTMLDivElement;
+  private mpShareUrlEl!: HTMLInputElement;
+  private mpRosterEl!: HTMLDivElement;
+  private mpHeroPickerEl!: HTMLDivElement;
+  private mpAutoSkipBtn!: HTMLButtonElement;
+  private mpStartBtn!: HTMLButtonElement;
+  private mpWaitNoteEl!: HTMLDivElement;
+  private squadHudEl!: HTMLDivElement;
+  private downedBannerEl!: HTMLDivElement;
+  private revivePromptEl!: HTMLDivElement;
+  private revivePromptTextEl!: HTMLDivElement;
+  private revivePromptFillEl!: HTMLDivElement;
+  private reviveTouchBtn!: HTMLButtonElement;
+  private mpLobbyOpen = false;
+  private mpModeActive = false;
+  private mpTransport: MpActiveTransport = 'P2P';
+  private mpCurrentRoom: MpRoomState | null = null;
+  private mpYouId = '';
+  private mpLanIps: string[] = [];
+  private lastSquadKey = '';
 
   // Juice timers
   private crosshairSpread = 0;
@@ -246,6 +336,21 @@ export class UIManager {
           <div class="wave-banner-sub" data-el="waveBannerSub">RAKRAKAN NA!</div>
         </div>
 
+        <div class="squad-hud hidden" data-el="squadHud"></div>
+
+        <div class="downed-banner hidden" data-el="downedBanner">
+          <div class="downed-title">NATUMBA KA!</div>
+          <div class="downed-sub">Hintayin ang kakampi na i-revive ka [F] o matapos ang wave</div>
+        </div>
+
+        <div class="revive-prompt hidden" data-el="revivePrompt">
+          <div class="revive-prompt-text" data-el="revivePromptText">[F] I-REVIVE</div>
+          <div class="revive-track">
+            <div class="revive-fill" data-el="revivePromptFill" style="width: 0%"></div>
+          </div>
+          <button type="button" class="revive-touch-btn hidden" data-btn="reviveHold">HAWAKAN PARA I-REVIVE</button>
+        </div>
+
         <div class="cash-popups" data-el="cashPopups"></div>
         <div class="toast-msg" data-el="toast"></div>
       </div>
@@ -383,8 +488,131 @@ export class UIManager {
           </div>
           <div class="menu-cta-row">
             <button class="btn-primary btn-rakrakan" data-btn="play">SIMULAN ANG RAKRAKAN</button>
+            <button type="button" class="btn-secondary btn-mp" data-btn="openMp">WIFI MULTIPLAYER (MAX 5)</button>
             <button type="button" class="btn-secondary btn-install hidden" data-btn="installApp">📲 ILAGAY SA PHONE</button>
           </div>
+        </div>
+      </div>
+
+      <!-- Same-WiFi Multiplayer Lobby Overlay -->
+      <div class="overlay-backdrop hidden" data-el="mpOverlay">
+        <div class="overlay-card mp-card">
+          <div class="pinoy-flag-bar"></div>
+          <div class="mp-header">
+            <div>
+              <div class="game-eyebrow" style="margin-bottom: 2px;">SAME-WIFI CO-OP · MAX ${MAX_MP_PLAYERS} PLAYERS</div>
+              <h2 class="game-title" style="font-size: 28px; margin-bottom: 0;">BARANGAY SQUAD LOBBY</h2>
+            </div>
+            <button type="button" class="btn-secondary btn-mp-close" data-btn="closeMp">ISARA</button>
+          </div>
+
+          <div class="mp-status" data-el="mpStatus">Kinokonekta...</div>
+
+          <div class="mp-mode-tabs">
+            <button type="button" class="mp-mode-tab active" data-btn="mpModeP2P">📱 PHONE-ONLY (NO PC)</button>
+            <button type="button" class="mp-mode-tab" data-btn="mpModeLan">💻 WIFI SERVER (OFFLINE LAN)</button>
+          </div>
+
+          <div class="mp-server-row hidden" data-el="mpServerRow">
+            <label class="mp-label" for="mp-server-input">WiFi Server URL (hal. 192.168.18.9:4173)</label>
+            <div class="mp-inline-row">
+              <input id="mp-server-input" class="mp-input" type="text" placeholder="192.168.x.x:4173" data-el="mpServerInput" />
+              <button type="button" class="btn-secondary" data-btn="mpConnect">KONEK</button>
+            </div>
+            <div class="mp-hint">Sa host PC, patakbuhin ang <code>npm run lan:build</code> at buksan ang WiFi URL sa lahat ng device na nasa iisang WiFi.</div>
+          </div>
+
+          <!-- Room Browser View -->
+          <div class="mp-browse" data-el="mpBrowseView">
+            <div class="mp-name-bar">
+              <label class="mp-label" for="mp-name-input">Pangalan mo</label>
+              <input id="mp-name-input" class="mp-input" type="text" maxlength="16" placeholder="Hal. Juan" data-el="mpNameInput" />
+            </div>
+
+            <div class="mp-action-grid">
+              <div class="mp-box">
+                <div class="mp-box-title">Gumawa ng Bagong Room</div>
+                <div class="mp-box-sub">Ikaw ang magiging Host (max 5 kakampi sa iisang WiFi).</div>
+                <button type="button" class="btn-primary btn-mp-host" data-btn="mpCreate">GUMAWA NG ROOM (HOST)</button>
+              </div>
+              <div class="mp-box">
+                <div class="mp-box-title">Sumali gamit ang Code</div>
+                <div class="mp-inline-row">
+                  <input class="mp-input mp-code-input" type="text" maxlength="4" placeholder="AB12" data-el="mpJoinCode" />
+                  <button type="button" class="btn-secondary" data-btn="mpJoin">SUMALI</button>
+                </div>
+                <div class="mp-box-sub" style="margin-top: 6px;">O piliin ang active room sa ibaba:</div>
+              </div>
+            </div>
+
+            <div class="mp-p2p-note" data-el="mpP2pNote">
+              <strong>Walang PC na kailangan!</strong> Gumagana ito kahit puro phone lang (Android / iPhone) sa iisang WiFi o mobile data.
+              <ol>
+                <li>Ang <strong>Host phone</strong> ay pipindot ng <strong>Gumawa ng Room</strong>.</li>
+                <li>Ang ibang phone (max 4 kakampi) ay mag-i-scan ng <strong>QR code</strong> o magta-type ng <strong>4-letter Code</strong>.</li>
+              </ol>
+            </div>
+
+            <div class="mp-lan-section hidden" data-el="mpLanSection">
+              <div class="mp-rooms-header">
+                <span>MGA ROOM SA WIFI</span>
+                <button type="button" class="mp-refresh-btn" data-btn="mpRefresh">I-REFRESH</button>
+              </div>
+              <div class="mp-room-list" data-el="mpRoomList">
+                <div class="mp-empty">Wala pang bukas na room sa WiFi na ito.</div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Active Room Lobby View -->
+          <div class="mp-lobby hidden" data-el="mpLobbyView">
+            <div class="mp-room-banner">
+              <div class="mp-room-banner-left">
+                <div class="mp-room-name" data-el="mpRoomTitle">Squad Room</div>
+                <div class="mp-share-row">
+                  <input class="mp-share-input" type="text" readonly data-el="mpShareUrl" />
+                  <button type="button" class="mp-copy-btn" data-btn="mpCopyUrl">KOPYA LINK</button>
+                </div>
+                <div class="mp-qr-tip">I-tap ang QR code para palakihin at madaling i-scan ng kakampi!</div>
+              </div>
+              <div class="mp-room-banner-right">
+                <button type="button" class="mp-qr-btn" data-el="mpQrBox" title="I-tap para palakihin ang QR code"></button>
+                <div class="mp-code-badge">
+                  <span>CODE</span>
+                  <strong data-el="mpRoomCode">----</strong>
+                </div>
+              </div>
+            </div>
+
+            <div class="mp-hero-bar">
+              <span class="mp-label">Pumili ng Karakter:</span>
+              <div class="mp-hero-pills" data-el="mpHeroPicker"></div>
+            </div>
+
+            <div class="mp-roster" data-el="mpRoster"></div>
+
+            <div class="mp-lobby-footer">
+              <button type="button" class="btn-secondary" data-btn="mpLeave">UMALIS SA ROOM</button>
+              <button type="button" class="btn-toggle on" data-btn="mpAutoSkip">
+                <span class="toggle-dot"></span>
+                <span>Auto Skip</span>
+              </button>
+              <div class="mp-wait-note hidden" data-el="mpWaitNote">Naghihintay kay Host...</div>
+              <button type="button" class="btn-primary btn-rakrakan mp-start-btn" data-btn="mpStart">SIMULAN ANG LABAN</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Enlarged QR Invite Modal -->
+      <div class="overlay-backdrop hidden" data-el="mpQrModal">
+        <div class="overlay-card dialog-card mp-qr-modal-card">
+          <div class="pinoy-flag-bar"></div>
+          <div class="game-eyebrow">I-SCAN GAMIT ANG CAMERA NG PHONE</div>
+          <h3 class="game-title" style="font-size: 26px; margin-bottom: 10px;">SUMALI SA SQUAD</h3>
+          <div class="mp-qr-modal-svg" data-el="mpQrModalSvg"></div>
+          <div class="mp-qr-modal-code" data-el="mpQrModalCode">----</div>
+          <button type="button" class="btn-primary" style="padding: 10px 24px; font-size: 14px;" data-btn="closeQrModal">ISARA</button>
         </div>
       </div>
 
@@ -523,7 +751,7 @@ export class UIManager {
           <div class="pinoy-flag-bar"></div>
           <div class="game-eyebrow" style="color: #ff6e76;">Na-overrun ang Barangay</div>
           <h2 class="game-title rakrakan-title" style="font-size: 46px;">TAPOS NA!</h2>
-          <div class="go-stats">
+          <div class="go-stats" data-el="goStatsSolo">
             <div class="go-stat">
               <div class="go-stat-label">Wave na Naabot</div>
               <div class="go-stat-val" style="color: var(--accent-amber);" data-el="goWave">1</div>
@@ -545,7 +773,25 @@ export class UIManager {
               <div class="go-stat-val" style="color: var(--accent-gold);" data-el="goHs">0</div>
             </div>
           </div>
-          <button class="btn-primary btn-danger" data-btn="restart">ULITIN ANG LABAN</button>
+          <div class="go-scoreboard hidden" data-el="goScoreboardWrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>PLAYER</th>
+                  <th>KARAKTER</th>
+                  <th>PATAY</th>
+                  <th>SAPOL</th>
+                  <th>KITA</th>
+                </tr>
+              </thead>
+              <tbody data-el="goScoreboardBody"></tbody>
+            </table>
+          </div>
+          <div class="go-guest-note hidden" data-el="goGuestNote">Naghihintay kay Host para sa rematch...</div>
+          <div class="menu-cta-row">
+            <button class="btn-primary btn-danger" data-btn="restart">ULITIN ANG LABAN</button>
+            <button type="button" class="btn-secondary hidden" data-btn="goMenu">BALIK SA MENU</button>
+          </div>
         </div>
       </div>
     `;
@@ -635,6 +881,48 @@ export class UIManager {
     this.goCashEl = q('goCash');
     this.goAccEl = q('goAcc');
     this.goHsEl = q('goHs');
+    this.goStatsSoloEl = q('goStatsSolo');
+    this.goScoreboardWrapEl = q('goScoreboardWrap');
+    this.goScoreboardBodyEl = q<HTMLTableSectionElement>('goScoreboardBody');
+    this.goRestartBtn = this.root.querySelector<HTMLButtonElement>('[data-btn="restart"]')!;
+    this.goMenuBtn = this.root.querySelector<HTMLButtonElement>('[data-btn="goMenu"]')!;
+    this.goGuestNoteEl = q('goGuestNote');
+
+    this.mpOverlay = q('mpOverlay');
+    this.mpStatusEl = q('mpStatus');
+    this.mpModeP2PBtn = this.root.querySelector<HTMLButtonElement>('[data-btn="mpModeP2P"]')!;
+    this.mpModeLanBtn = this.root.querySelector<HTMLButtonElement>('[data-btn="mpModeLan"]')!;
+    this.mpP2pNoteEl = q('mpP2pNote');
+    this.mpLanSectionEl = q('mpLanSection');
+    this.mpQrBoxEl = this.root.querySelector<HTMLButtonElement>('[data-el="mpQrBox"]')!;
+    this.mpQrModalEl = q('mpQrModal');
+    this.mpQrModalSvgEl = q('mpQrModalSvg');
+    this.mpQrModalCodeEl = q('mpQrModalCode');
+    this.mpNameInput = q<HTMLInputElement>('mpNameInput');
+    this.mpServerRowEl = q('mpServerRow');
+    this.mpServerInput = q<HTMLInputElement>('mpServerInput');
+    this.mpBrowseView = q('mpBrowseView');
+    this.mpRoomListEl = q('mpRoomList');
+    this.mpJoinCodeInput = q<HTMLInputElement>('mpJoinCode');
+    this.mpLobbyView = q('mpLobbyView');
+    this.mpRoomTitleEl = q('mpRoomTitle');
+    this.mpRoomCodeEl = q('mpRoomCode');
+    this.mpShareUrlEl = q<HTMLInputElement>('mpShareUrl');
+    this.mpRosterEl = q('mpRoster');
+    this.mpHeroPickerEl = q('mpHeroPicker');
+    this.mpAutoSkipBtn = this.root.querySelector<HTMLButtonElement>('[data-btn="mpAutoSkip"]')!;
+    this.mpStartBtn = this.root.querySelector<HTMLButtonElement>('[data-btn="mpStart"]')!;
+    this.mpWaitNoteEl = q('mpWaitNote');
+    this.squadHudEl = q('squadHud');
+    this.downedBannerEl = q('downedBanner');
+    this.revivePromptEl = q('revivePrompt');
+    this.revivePromptTextEl = q('revivePromptText');
+    this.revivePromptFillEl = q('revivePromptFill');
+    this.reviveTouchBtn = this.root.querySelector<HTMLButtonElement>('[data-btn="reviveHold"]')!;
+
+    const savedName = window.localStorage.getItem('rakrakan_player_name') ?? '';
+    this.mpNameInput.value = savedName || `Player${Math.floor(1 + Math.random() * 99)}`;
+    this.buildMpHeroPicker();
   }
 
   private bindButtons(): void {
@@ -646,11 +934,103 @@ export class UIManager {
       ?.addEventListener('click', () => this.actions.onSkipIntermission());
     this.hudAutoSkipBtn.addEventListener('click', () => this.actions.onToggleAutoSkip());
     this.shopAutoSkipBtn.addEventListener('click', () => this.actions.onToggleAutoSkip());
-    this.root.querySelector('[data-btn="restart"]')?.addEventListener('click', () => this.actions.onRestart());
+    this.root.querySelector('[data-btn="restart"]')?.addEventListener('click', () => {
+      if (this.mpModeActive) {
+        this.actions.onMpRematch?.();
+      } else {
+        this.actions.onRestart();
+      }
+    });
+    this.goMenuBtn.addEventListener('click', () => this.actions.onMpReturnMenu?.());
     this.installBtn.addEventListener('click', () => this.actions.onInstallApp?.());
     this.root.querySelector('[data-btn="closeInstall"]')?.addEventListener('click', () => {
       this.installOverlay.classList.add('hidden');
     });
+
+    // Multiplayer Lobby bindings
+    this.root.querySelector('[data-btn="openMp"]')?.addEventListener('click', () => {
+      this.actions.onOpenMultiplayer?.();
+    });
+    this.root.querySelector('[data-btn="closeMp"]')?.addEventListener('click', () => {
+      this.actions.onCloseMultiplayer?.();
+    });
+    this.root.querySelector('[data-btn="mpConnect"]')?.addEventListener('click', () => {
+      this.actions.onMpConnectServer?.(this.mpServerInput.value);
+    });
+    this.mpModeP2PBtn.addEventListener('click', () => {
+      this.actions.onMpSwitchTransport?.('P2P');
+    });
+    this.mpModeLanBtn.addEventListener('click', () => {
+      this.actions.onMpSwitchTransport?.('LAN');
+    });
+    this.mpQrBoxEl.addEventListener('click', () => {
+      if (this.mpCurrentRoom) {
+        this.mpQrModalEl.classList.remove('hidden');
+      }
+    });
+    this.root.querySelector('[data-btn="closeQrModal"]')?.addEventListener('click', () => {
+      this.mpQrModalEl.classList.add('hidden');
+    });
+    this.root.querySelector('[data-btn="mpRefresh"]')?.addEventListener('click', () => {
+      this.actions.onMpRefreshRooms?.();
+    });
+    this.root.querySelector('[data-btn="mpCreate"]')?.addEventListener('click', () => {
+      this.persistPlayerName();
+      this.actions.onMpCreateRoom?.(this.getMpPlayerName());
+    });
+    this.root.querySelector('[data-btn="mpJoin"]')?.addEventListener('click', () => {
+      this.persistPlayerName();
+      this.actions.onMpJoinRoom?.(this.mpJoinCodeInput.value, this.getMpPlayerName());
+    });
+    this.mpJoinCodeInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        this.persistPlayerName();
+        this.actions.onMpJoinRoom?.(this.mpJoinCodeInput.value, this.getMpPlayerName());
+      }
+    });
+    this.mpNameInput.addEventListener('change', () => {
+      this.persistPlayerName();
+      if (this.mpCurrentRoom) {
+        this.actions.onMpRename?.(this.getMpPlayerName());
+      }
+    });
+    this.root.querySelector('[data-btn="mpLeave"]')?.addEventListener('click', () => {
+      this.actions.onMpLeaveRoom?.();
+    });
+    this.mpAutoSkipBtn.addEventListener('click', () => {
+      this.actions.onMpToggleAutoSkip?.();
+    });
+    this.mpStartBtn.addEventListener('click', () => {
+      this.actions.onMpStartMatch?.();
+    });
+    this.root.querySelector('[data-btn="mpCopyUrl"]')?.addEventListener('click', () => {
+      const val = this.mpShareUrlEl.value;
+      if (!val) return;
+      if (navigator.clipboard?.writeText) {
+        navigator.clipboard
+          .writeText(val)
+          .then(() => this.showToast('Nakopya na ang WiFi link!', 1.5))
+          .catch(() => this.fallbackCopyInput(this.mpShareUrlEl));
+      } else {
+        this.fallbackCopyInput(this.mpShareUrlEl);
+      }
+    });
+
+    // Touch hold-to-revive button
+    const startRevive = (e: Event) => {
+      e.preventDefault();
+      e.stopPropagation();
+      this.actions.onReviveHold?.(true);
+    };
+    const endRevive = (e: Event) => {
+      e.preventDefault();
+      e.stopPropagation();
+      this.actions.onReviveHold?.(false);
+    };
+    this.reviveTouchBtn.addEventListener('pointerdown', startRevive);
+    this.reviveTouchBtn.addEventListener('pointerup', endRevive);
+    this.reviveTouchBtn.addEventListener('pointercancel', endRevive);
+    this.reviveTouchBtn.addEventListener('pointerleave', endRevive);
 
     // Make bottom slot strip directly tappable for mobile players (and clickable on desktop)
     const bindSlot = (el: HTMLElement, target: SlotTapTarget) => {
@@ -820,7 +1200,8 @@ export class UIManager {
 
     // Toggle top-level overlays
     const inRun = snap.state === GameState.PLAYING || snap.state === GameState.INTERMISSION;
-    this.menuOverlay.classList.toggle('hidden', snap.state !== GameState.MENU);
+    this.mpOverlay.classList.toggle('hidden', !this.mpLobbyOpen);
+    this.menuOverlay.classList.toggle('hidden', snap.state !== GameState.MENU || this.mpLobbyOpen);
     this.gameOverOverlay.classList.toggle('hidden', snap.state !== GameState.GAME_OVER);
     this.hudEl.classList.toggle('hidden', !inRun);
     this.shopOverlay.classList.toggle('hidden', !(inRun && snap.shopOpen));
@@ -838,11 +1219,16 @@ export class UIManager {
       this.goAccEl.textContent = `${snap.accuracy}%`;
       this.goHsEl.textContent = String(snap.headshots);
       this.lowHpPulse.classList.add('hidden');
+      this.downedBannerEl.classList.add('hidden');
+      this.revivePromptEl.classList.add('hidden');
       return;
     }
 
     if (!inRun) {
       this.lowHpPulse.classList.add('hidden');
+      this.squadHudEl.classList.add('hidden');
+      this.downedBannerEl.classList.add('hidden');
+      this.revivePromptEl.classList.add('hidden');
       return;
     }
 
@@ -1187,5 +1573,319 @@ export class UIManager {
       this.shopItems[ShopItemId.TURRET].btn.textContent = `[9] BILI — ₱${snap.turretCost}`;
       this.shopItems[ShopItemId.TURRET].btn.disabled = snap.cash < snap.turretCost;
     }
+  }
+
+  private buildMpHeroPicker(): void {
+    this.mpHeroPickerEl.innerHTML = MP_HERO_IDS.map(
+      (id) => `<button type="button" class="mp-hero-pill" data-mp-hero="${id}">${escapeHtml(HERO_LABELS[id])}</button>`,
+    ).join('');
+    for (const btn of this.mpHeroPickerEl.querySelectorAll<HTMLButtonElement>('[data-mp-hero]')) {
+      btn.addEventListener('click', () => {
+        const hero = btn.dataset.mpHero as PlayerCharacterId;
+        this.actions.onMpSelectHero?.(hero);
+      });
+    }
+  }
+
+  private persistPlayerName(): void {
+    const val = this.getMpPlayerName();
+    try {
+      window.localStorage.setItem('rakrakan_player_name', val);
+    } catch {
+      // ignore storage restrictions
+    }
+  }
+
+  public getMpPlayerName(): string {
+    return this.mpNameInput.value.trim().slice(0, 16) || 'Player';
+  }
+
+  public setMpJoinCode(code: string): void {
+    this.mpJoinCodeInput.value = code.trim().toUpperCase().slice(0, 4);
+  }
+
+  private fallbackCopyInput(input: HTMLInputElement): void {
+    try {
+      input.focus();
+      input.select();
+      document.execCommand('copy');
+      this.showToast('Nakopya na ang WiFi link!', 1.5);
+    } catch {
+      this.showToast('Piliin at kopyahin ang link manually.', 1.8);
+    }
+  }
+
+  public setMultiplayerLobbyOpen(open: boolean): void {
+    this.mpLobbyOpen = open;
+    this.mpOverlay.classList.toggle('hidden', !open);
+    if (open) {
+      this.menuOverlay.classList.add('hidden');
+    }
+  }
+
+  public setMpStatus(status: MpConnectionStatus, detail?: string): void {
+    this.mpStatusEl.classList.remove('ok', 'err', 'connecting');
+    if (status === 'CONNECTED') {
+      this.mpStatusEl.classList.add('ok');
+      this.mpStatusEl.textContent = detail || 'Handa na!';
+      this.mpServerRowEl.classList.add('hidden');
+    } else if (status === 'CONNECTING') {
+      this.mpStatusEl.classList.add('connecting');
+      this.mpStatusEl.textContent = detail || 'Kinokonekta...';
+    } else if (status === 'ERROR') {
+      this.mpStatusEl.classList.add('err');
+      this.mpStatusEl.textContent = detail || 'Hindi maka-connect.';
+      this.mpServerRowEl.classList.toggle('hidden', this.mpTransport !== 'LAN');
+    } else {
+      this.mpStatusEl.textContent = detail || 'Hindi pa nakakonekta.';
+    }
+  }
+
+  public setMpTransport(transport: MpActiveTransport): void {
+    this.mpTransport = transport;
+    this.mpModeP2PBtn.classList.toggle('active', transport === 'P2P');
+    this.mpModeLanBtn.classList.toggle('active', transport === 'LAN');
+    this.mpP2pNoteEl.classList.toggle('hidden', transport !== 'P2P');
+    this.mpLanSectionEl.classList.toggle('hidden', transport !== 'LAN');
+    if (transport === 'P2P') {
+      this.mpServerRowEl.classList.add('hidden');
+    }
+    this.updateShareUrl();
+  }
+
+  public setMpLanIps(ips: string[]): void {
+    this.mpLanIps = ips;
+    this.updateShareUrl();
+  }
+
+  private updateShareUrl(): void {
+    if (!this.mpCurrentRoom) {
+      this.mpShareUrlEl.value = '';
+      this.mpQrBoxEl.innerHTML = '';
+      this.mpQrModalSvgEl.innerHTML = '';
+      this.mpQrModalCodeEl.textContent = '----';
+      return;
+    }
+    const loc = window.location;
+    const isLocalHost = loc.hostname === 'localhost' || loc.hostname === '127.0.0.1';
+    const hostPart =
+      this.mpTransport === 'LAN' && isLocalHost && this.mpLanIps.length > 0
+        ? `${this.mpLanIps[0]}${loc.port ? `:${loc.port}` : ''}`
+        : loc.host;
+    const basePath = loc.pathname;
+    const params = new URLSearchParams();
+    params.set('join', this.mpCurrentRoom.code);
+    if (this.mpTransport === 'P2P') params.set('mp', 'p2p');
+    const url = `${loc.protocol}//${hostPart}${basePath}?${params.toString()}`;
+    this.mpShareUrlEl.value = url;
+
+    // Render crisp client-side SVG QR code (works completely offline!)
+    try {
+      const qr = qrcode(0, 'M');
+      qr.addData(url);
+      qr.make();
+      const svg = qr.createSvgTag({ cellSize: 4, margin: 2, scalable: true });
+      this.mpQrBoxEl.innerHTML = svg;
+      this.mpQrModalSvgEl.innerHTML = svg;
+      this.mpQrModalCodeEl.textContent = this.mpCurrentRoom.code;
+    } catch {
+      this.mpQrBoxEl.textContent = 'QR';
+    }
+  }
+
+  public renderMpRooms(rooms: MpRoomSummary[]): void {
+    if (rooms.length === 0) {
+      this.mpRoomListEl.innerHTML = `<div class="mp-empty">Wala pang bukas na room sa WiFi na ito. Gumawa ng bago!</div>`;
+      return;
+    }
+    this.mpRoomListEl.innerHTML = rooms
+      .map((r) => {
+        const full = r.playerCount >= r.maxPlayers;
+        const playing = r.status === 'PLAYING';
+        const disabled = full || playing;
+        const btnLabel = playing ? 'NASA LABAN' : full ? 'PUNO' : 'SUMALI';
+        return `
+          <div class="mp-room-item">
+            <div class="mp-room-info">
+              <div class="mp-room-item-title">${escapeHtml(r.name)} <span class="mp-room-code-pill">${escapeHtml(r.code)}</span></div>
+              <div class="mp-room-item-meta">Host: ${escapeHtml(r.hostName)} · <strong>${r.playerCount}/${r.maxPlayers}</strong> players</div>
+            </div>
+            <button type="button" class="btn-primary mp-join-row-btn" data-join-code="${escapeHtml(r.code)}" ${disabled ? 'disabled' : ''}>${btnLabel}</button>
+          </div>
+        `;
+      })
+      .join('');
+
+    for (const btn of this.mpRoomListEl.querySelectorAll<HTMLButtonElement>('[data-join-code]')) {
+      btn.addEventListener('click', () => {
+        this.persistPlayerName();
+        const code = btn.dataset.joinCode ?? '';
+        this.actions.onMpJoinRoom?.(code, this.getMpPlayerName());
+      });
+    }
+  }
+
+  public renderMpRoom(room: MpRoomState | null, youId: string, isHost: boolean): void {
+    this.mpCurrentRoom = room;
+    this.mpYouId = youId;
+
+    if (!room) {
+      this.mpBrowseView.classList.remove('hidden');
+      this.mpLobbyView.classList.add('hidden');
+      this.mpQrModalEl.classList.add('hidden');
+      return;
+    }
+
+    this.mpBrowseView.classList.add('hidden');
+    this.mpLobbyView.classList.remove('hidden');
+    this.mpRoomTitleEl.textContent = room.name;
+    this.mpRoomCodeEl.textContent = room.code;
+    this.updateShareUrl();
+
+    const you = room.players.find((p) => p.id === youId);
+    for (const pill of this.mpHeroPickerEl.querySelectorAll<HTMLButtonElement>('[data-mp-hero]')) {
+      pill.classList.toggle('active', pill.dataset.mpHero === you?.characterId);
+    }
+
+    // Build 5-slot squad roster
+    const slots: string[] = [];
+    for (let s = 0; s < MAX_MP_PLAYERS; s++) {
+      const p = room.players.find((m) => m.slot === s);
+      const color = SQUAD_COLORS[s % SQUAD_COLORS.length];
+      if (p) {
+        const isYou = p.id === this.mpYouId;
+        const portrait =
+          p.characterId === PlayerCharacterId.SOLDIER
+            ? `<div class="mp-slot-icon">🛡️</div>`
+            : `<img src="${import.meta.env.BASE_URL}portraits/${p.characterId === PlayerCharacterId.BATANG_KALYE ? 'batangkalye' : p.characterId.toLowerCase()}.png" alt="${escapeHtml(HERO_LABELS[p.characterId])}" />`;
+        slots.push(`
+          <div class="mp-slot occupied" style="border-color: ${color};">
+            <span class="mp-slot-num" style="background: ${color};">P${s + 1}</span>
+            <div class="mp-slot-avatar">${portrait}</div>
+            <div class="mp-slot-meta">
+              <div class="mp-slot-name">${escapeHtml(p.name)}${isYou ? ' (Ikaw)' : ''}${p.isHost ? ' 👑' : ''}</div>
+              <div class="mp-slot-hero">${escapeHtml(HERO_LABELS[p.characterId])}</div>
+            </div>
+          </div>
+        `);
+      } else {
+        slots.push(`
+          <div class="mp-slot empty">
+            <span class="mp-slot-num muted">P${s + 1}</span>
+            <div class="mp-slot-empty-text">Bakante · Hintay ng kakampi</div>
+          </div>
+        `);
+      }
+    }
+    this.mpRosterEl.innerHTML = slots.join('');
+
+    this.mpAutoSkipBtn.classList.toggle('on', room.autoSkip);
+    this.mpAutoSkipBtn.disabled = !isHost;
+    this.mpAutoSkipBtn.querySelector('span:last-child')!.textContent = room.autoSkip
+      ? 'Auto Skip: ON'
+      : 'Auto Skip: OFF';
+
+    this.mpStartBtn.classList.toggle('hidden', !isHost);
+    this.mpStartBtn.textContent = `SIMULAN ANG LABAN (${room.players.length}/${MAX_MP_PLAYERS})`;
+    this.mpWaitNoteEl.classList.toggle('hidden', isHost);
+  }
+
+  public setMultiplayerMode(active: boolean, isHost: boolean): void {
+    this.mpModeActive = active;
+    this.hudAutoSkipBtn.disabled = active && !isHost;
+    this.shopAutoSkipBtn.disabled = active && !isHost;
+    this.shopSkipBtn.disabled = active && !isHost;
+    if (!active) {
+      this.squadHudEl.classList.add('hidden');
+      this.downedBannerEl.classList.add('hidden');
+      this.revivePromptEl.classList.add('hidden');
+      this.goStatsSoloEl.classList.remove('hidden');
+      this.goScoreboardWrapEl.classList.add('hidden');
+      this.goGuestNoteEl.classList.add('hidden');
+      this.goMenuBtn.classList.add('hidden');
+      this.goRestartBtn.classList.remove('hidden');
+      this.goRestartBtn.textContent = 'ULITIN ANG LABAN';
+    }
+  }
+
+  public updateSquadHud(entries: SquadHudEntry[]): void {
+    const others = entries.filter((e) => !e.isYou);
+    if (!this.mpModeActive || others.length === 0) {
+      this.squadHudEl.classList.add('hidden');
+      this.lastSquadKey = '';
+      return;
+    }
+    const key = others
+      .map((e) => `${e.id}:${Math.ceil(e.hp)}:${e.maxHp}:${e.downed ? 1 : 0}:${e.kills}`)
+      .join('|');
+    if (key === this.lastSquadKey) return;
+    this.lastSquadKey = key;
+
+    this.squadHudEl.classList.remove('hidden');
+    this.squadHudEl.innerHTML = others
+      .map((p) => {
+        const pct = Math.max(0, Math.min(100, (p.hp / Math.max(1, p.maxHp)) * 100));
+        const color = SQUAD_COLORS[p.slot % SQUAD_COLORS.length];
+        return `
+          <div class="squad-row ${p.downed ? 'downed' : ''}">
+            <span class="squad-dot" style="background: ${color};">P${p.slot + 1}</span>
+            <div class="squad-info">
+              <div class="squad-top">
+                <span class="squad-name">${escapeHtml(p.name)}</span>
+                <span class="squad-status">${p.downed ? 'NATUMBA!' : `${p.kills}K`}</span>
+              </div>
+              <div class="squad-bar"><div class="squad-bar-fill" style="width: ${pct}%; background: ${p.downed ? '#ff4d57' : pct > 50 ? '#5be06d' : '#f5b942'};"></div></div>
+            </div>
+          </div>
+        `;
+      })
+      .join('');
+  }
+
+  public setDownedAndReviveUI(
+    localDowned: boolean,
+    reviveTargetName: string | null,
+    reviveProgress: number,
+  ): void {
+    this.downedBannerEl.classList.toggle('hidden', !localDowned);
+    const showRevive = !localDowned && reviveTargetName !== null;
+    this.revivePromptEl.classList.toggle('hidden', !showRevive);
+    if (showRevive) {
+      this.revivePromptTextEl.textContent = this.touchMode
+        ? `I-REVIVE SI ${reviveTargetName.toUpperCase()}`
+        : `[F] I-REVIVE SI ${reviveTargetName.toUpperCase()}`;
+      this.revivePromptFillEl.style.width = `${Math.round(reviveProgress * 100)}%`;
+      this.reviveTouchBtn.classList.toggle('hidden', !this.touchMode);
+    }
+  }
+
+  public showMultiplayerGameOver(
+    wave: number,
+    scoreboard: NetScoreboardEntry[],
+    isHost: boolean,
+  ): void {
+    this.goWaveEl.textContent = String(wave);
+    this.goStatsSoloEl.classList.add('hidden');
+    this.goScoreboardWrapEl.classList.remove('hidden');
+    this.goScoreboardBodyEl.innerHTML = [...scoreboard]
+      .sort((a, b) => b.kills - a.kills || b.totalCash - a.totalCash)
+      .map((row) => {
+        const color = SQUAD_COLORS[row.slot % SQUAD_COLORS.length];
+        return `
+          <tr>
+            <td><span class="squad-dot" style="background: ${color}; margin-right: 6px;">P${row.slot + 1}</span>${escapeHtml(row.name)}</td>
+            <td>${escapeHtml(HERO_LABELS[row.char])}</td>
+            <td>${row.kills}</td>
+            <td>${row.hs}</td>
+            <td style="color: var(--accent-gold);">₱${row.totalCash}</td>
+          </tr>
+        `;
+      })
+      .join('');
+
+    this.goRestartBtn.classList.toggle('hidden', !isHost);
+    this.goRestartBtn.textContent = 'BALIK SA LOBBY (REMATCH)';
+    this.goGuestNoteEl.classList.toggle('hidden', isHost);
+    this.goMenuBtn.classList.remove('hidden');
   }
 }

@@ -15,6 +15,17 @@ import { ZombieManager } from './enemies/ZombieManager.ts';
 import { BARRICADE_COST, DefenseManager, TURRET_COST } from './defenses/DefenseManager.ts';
 import { UIManager, type SlotTapTarget } from './ui/UIManager.ts';
 import { MobileControls } from './ui/MobileControls.ts';
+import { MultiplayerClient, type MpTransportMode } from './net/MultiplayerClient.ts';
+import { RemotePlayersManager } from './net/RemotePlayersManager.ts';
+import {
+  round2,
+  type ClientToHostMessage,
+  type HostToClientMessage,
+  type NetPlayerSnapshot,
+  type NetScoreboardEntry,
+  type SquadHudEntry,
+} from './net/protocol.ts';
+import type { PlayerTarget } from './enemies/ZombieManager.ts';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt(): Promise<void>;
@@ -79,6 +90,8 @@ class ZombieRushGame {
   private readonly defenses: DefenseManager;
   private readonly ui: UIManager;
   private readonly mobileControls: MobileControls;
+  private readonly mp: MultiplayerClient;
+  private readonly remotePlayers: RemotePlayersManager;
 
   // Game state
   private selectedCharacter: PlayerCharacterId = PlayerCharacterId.NANAY;
@@ -97,6 +110,25 @@ class ZombieRushGame {
   private playerMaxHp = 100;
   private hp = 100;
 
+  // Multiplayer runtime state
+  private mpMode = false;
+  private mpIsHost = false;
+  private mpPlayers = new Map<string, NetPlayerSnapshot>();
+  private mpGuestReviving = new Map<string, string | null>();
+  private mpDowned = false;
+  private mpReviveHeld = false;
+  private mpTouchReviveHeld = false;
+  private mpCurrentReviveTargetId: string | null = null;
+  private mpSnapTimer = 0;
+  private mpInputTimer = 0;
+  private mpDefBeatTimer = 0;
+  private mpDefDirty = false;
+  private mpGuestZombiesRemaining = 0;
+  private readonly mpTmpPlayerTargets: PlayerTarget[] = [];
+  private readonly mpTmpFootPos = new THREE.Vector3();
+  private readonly mpTmpAimDir = new THREE.Vector3();
+  private readonly mpTmpAimEnd = new THREE.Vector3();
+
   private menuOrbitAngle = 0.65;
   private lastTime = 0;
   private rafId = 0;
@@ -105,6 +137,7 @@ class ZombieRushGame {
 
   private readonly handleResize: () => void;
   private readonly handleKeyDown: (e: KeyboardEvent) => void;
+  private readonly handleKeyUp: (e: KeyboardEvent) => void;
   private readonly handleMouseDown: (e: MouseEvent) => void;
   private readonly handleWheel: (e: WheelEvent) => void;
   private readonly handleContextMenu: (e: MouseEvent) => void;
@@ -152,7 +185,7 @@ class ZombieRushGame {
         this.weapons.suppressFire(0.2);
       } else if (this.state === GameState.PLAYING || this.state === GameState.INTERMISSION) {
         if (!this.shopOpen) {
-          this.player.setEnabled(true);
+          this.player.setEnabled(!this.mpDowned);
           this.weapons.suppressFire(0.18);
         }
       }
@@ -178,6 +211,48 @@ class ZombieRushGame {
 
     this.zombies = new ZombieManager(this.scene, this.arena, this.sfx);
     this.defenses = new DefenseManager(this.world, this.scene, this.camera, this.arena, this.sfx);
+    this.remotePlayers = new RemotePlayersManager(this.scene);
+
+    this.mp = new MultiplayerClient({
+      onStatusChange: (status, detail) => this.ui.setMpStatus(status, detail),
+      onTransportChange: (transport) => this.ui.setMpTransport(transport),
+      onRooms: (rooms) => this.ui.renderMpRooms(rooms),
+      onRoomJoined: (room, youId, isHost) => {
+        this.ui.setMpLanIps(this.mp.lanIps);
+        this.ui.renderMpRoom(room, youId, isHost);
+        const me = room.players.find((p) => p.id === youId);
+        if (me) this.selectedCharacter = me.characterId;
+      },
+      onRoomState: (room) => {
+        this.ui.renderMpRoom(room, this.mp.youId, this.mp.isHost);
+        if (this.mpMode && this.mpIsHost) {
+          this.zombies.setCoopPlayerCount(Math.max(1, room.players.length));
+        }
+      },
+      onPeerLeft: (peerId) => {
+        this.remotePlayers.removePlayer(peerId);
+        this.mpPlayers.delete(peerId);
+        this.mpGuestReviving.delete(peerId);
+        if (this.mpMode && this.mpIsHost && this.mpPlayers.size > 0) {
+          this.zombies.setCoopPlayerCount(this.mpPlayers.size);
+          this.checkAllPlayersDowned();
+        }
+      },
+      onHostLeft: (message) => {
+        this.ui.showToast(message, 2.8);
+        if (this.mpMode) {
+          this.exitMultiplayerToMenu();
+        } else {
+          this.ui.renderMpRoom(null, this.mp.youId, false);
+        }
+      },
+      onError: (message) => {
+        this.sfx.playError();
+        this.ui.showToast(message, 2.4);
+      },
+      onClientToHost: (fromId, msg) => this.handleClientToHostMessage(fromId, msg),
+      onHostToClient: (msg) => this.handleHostToClientMessage(msg),
+    });
 
     this.ui = new UIManager(container, {
       onPlay: () => this.startNewGame(),
@@ -193,6 +268,61 @@ class ZombieRushGame {
       onRestart: () => this.startNewGame(),
       onInstallApp: () => void this.handleInstallApp(),
       onSlotTap: (slot) => this.handleSlotTap(slot),
+      onOpenMultiplayer: () => void this.openMultiplayerLobby(),
+      onCloseMultiplayer: () => {
+        if (this.mp.inRoom) this.mp.leaveRoom();
+        this.ui.renderMpRoom(null, this.mp.youId, false);
+        this.ui.setMultiplayerLobbyOpen(false);
+      },
+      onMpConnectServer: (url) => {
+        void this.mp.connect('LAN', url).then((ok) => {
+          if (ok) {
+            this.ui.setMpLanIps(this.mp.lanIps);
+            this.mp.refreshRooms();
+          }
+        });
+      },
+      onMpSwitchTransport: (mode) => {
+        if (this.mp.inRoom) this.mp.leaveRoom();
+        this.ui.renderMpRoom(null, this.mp.youId, false);
+        void this.mp.connect(mode).then((ok) => {
+          if (ok && mode === 'LAN') {
+            this.ui.setMpLanIps(this.mp.lanIps);
+            this.mp.refreshRooms();
+          }
+        });
+      },
+      onMpRefreshRooms: () => this.mp.refreshRooms(),
+      onMpCreateRoom: (playerName) => {
+        this.mp.createRoom(playerName, this.selectedCharacter, `${playerName}'s Barangay`);
+      },
+      onMpJoinRoom: (code, playerName) => {
+        if (!code.trim()) {
+          this.ui.showToast('Ilagay muna ang 4-letter Room Code!', 1.8);
+          return;
+        }
+        this.mp.joinRoom(code, playerName, this.selectedCharacter, true);
+      },
+      onMpLeaveRoom: () => {
+        this.mp.leaveRoom();
+        this.ui.renderMpRoom(null, this.mp.youId, false);
+      },
+      onMpSelectHero: (id) => {
+        this.selectedCharacter = id;
+        this.sfx.playBuy();
+        this.mp.updateMember({ characterId: id });
+      },
+      onMpRename: (playerName) => this.mp.updateMember({ playerName }),
+      onMpToggleAutoSkip: () => {
+        if (!this.mp.isHostInRoom || !this.mp.room) return;
+        this.mp.updateMember({ autoSkip: !this.mp.room.autoSkip });
+      },
+      onMpStartMatch: () => this.startMultiplayerAsHost(),
+      onMpRematch: () => this.rematchToLobby(),
+      onMpReturnMenu: () => this.exitMultiplayerToMenu(),
+      onReviveHold: (holding) => {
+        this.mpTouchReviveHeld = holding;
+      },
     });
 
     this.mobileControls = new MobileControls(this.ui.root, {
@@ -231,6 +361,9 @@ class ZombieRushGame {
       this.renderer.setSize(w, h);
     };
     this.handleKeyDown = (e: KeyboardEvent) => this.onKeyDown(e);
+    this.handleKeyUp = (e: KeyboardEvent) => {
+      if (e.code === 'KeyF') this.mpReviveHeld = false;
+    };
     this.handleMouseDown = (e: MouseEvent) => this.onMouseDown(e);
     this.handleWheel = (e: WheelEvent) => this.onWheel(e);
     this.handleContextMenu = (e: MouseEvent) => {
@@ -258,11 +391,24 @@ class ZombieRushGame {
     window.addEventListener('resize', this.handleResize);
     window.addEventListener('orientationchange', this.handleResize);
     window.addEventListener('keydown', this.handleKeyDown);
+    window.addEventListener('keyup', this.handleKeyUp);
     window.addEventListener('mousedown', this.handleMouseDown);
     window.addEventListener('wheel', this.handleWheel, { passive: true });
     window.addEventListener('contextmenu', this.handleContextMenu);
     window.addEventListener('pointerdown', this.handleFirstTouch, { passive: true });
     document.addEventListener('visibilitychange', this.handleVisibilityChange);
+
+    // Check if opened from an invite link (?join=CODE or ?join=CODE&mp=p2p)
+    const params = new URLSearchParams(window.location.search);
+    const joinCode = params.get('join');
+    const mpParam = params.get('mp');
+    if (joinCode) {
+      this.ui.setMpJoinCode(joinCode);
+      const mode: MpTransportMode = mpParam === 'p2p' ? 'P2P' : mpParam === 'lan' ? 'LAN' : 'AUTO';
+      void this.openMultiplayerLobby(mode).then(() => {
+        this.ui.showToast(`Code ${joinCode.toUpperCase()} handa na — i-tap ang SUMALI!`, 2.8);
+      });
+    }
 
     // Place camera at nice initial overview position for the Menu screen
     this.updateMenuCamera(0);
@@ -354,7 +500,7 @@ class ZombieRushGame {
 
   private handleMobilePrimaryDown(): void {
     const inRun = this.state === GameState.PLAYING || this.state === GameState.INTERMISSION;
-    if (!inRun || this.shopOpen || !this.isPlayActive()) return;
+    if (!inRun || this.shopOpen || !this.isPlayActive() || this.mpDowned) return;
     this.sfx.unlock();
 
     if (this.defenses.activePlacement) {
@@ -491,6 +637,19 @@ class ZombieRushGame {
   }
 
   private startNewGame(): void {
+    this.mpMode = false;
+    this.mpIsHost = false;
+    this.mpDowned = false;
+    this.mpPlayers.clear();
+    this.mpGuestReviving.clear();
+    this.remotePlayers.clearAll();
+    this.zombies.setRemoteGuestMode(false, null);
+    this.zombies.setFxEmitter(null);
+    this.zombies.setCoopPlayerCount(1);
+    this.defenses.setRemoteGuestMode(false, null);
+    this.defenses.setHostCallbacks(null, null);
+    this.ui.setMultiplayerMode(false, false);
+
     this.sfx.unlock();
     this.zombies.clearAll();
     this.defenses.clearAll();
@@ -545,45 +704,29 @@ class ZombieRushGame {
     this.sfx.playWaveStart();
     const isBossWave = waveNum % 15 === 0;
     const bossIdx = isBossWave ? ((Math.floor(waveNum / 15) - 1) % 3) : -1;
+    let title = `WAVE ${waveNum}`;
+    let sub = waveNum === 1 ? 'RAKRAKAN NA! BANTAYAN ANG PLAZA' : 'SUMUSUGOD NA ANG MGA ZOMBIE!';
+    let duration = 2.6;
     if (bossIdx === 2) {
-      this.ui.showBanner(
-        `WAVE ${waveNum} · TIKBALANG CHARGER`,
-        append
-          ? `HUMANDA! SUMUSUGOD NA ANG KIDLAT-KABAYO!`
-          : `PATUMBAHIN ANG TIKBALANG CHARGER!`,
-        false,
-        4.4,
-      );
+      title = `WAVE ${waveNum} · TIKBALANG CHARGER`;
+      sub = append ? 'HUMANDA! SUMUSUGOD NA ANG KIDLAT-KABAYO!' : 'PATUMBAHIN ANG TIKBALANG CHARGER!';
+      duration = 4.4;
     } else if (bossIdx === 1) {
-      this.ui.showBanner(
-        `WAVE ${waveNum} · KAPRE BRUTE`,
-        append
-          ? `NANDITO NA ANG HIGANTE NG BALETE!`
-          : `PATUMBAHIN ANG KAPRE BRUTE!`,
-        false,
-        4.4,
-      );
+      title = `WAVE ${waveNum} · KAPRE BRUTE`;
+      sub = append ? 'NANDITO NA ANG HIGANTE NG BALETE!' : 'PATUMBAHIN ANG KAPRE BRUTE!';
+      duration = 4.4;
     } else if (bossIdx === 0) {
-      this.ui.showBanner(
-        `WAVE ${waveNum} · ASWANG BOSS`,
-        append
-          ? `BUMABA NA ANG MAY-PAKPAK NA HALIMAW!`
-          : `PATUMBAHIN ANG ASWANG BOSS!`,
-        false,
-        4.2,
-      );
+      title = `WAVE ${waveNum} · ASWANG BOSS`;
+      sub = append ? 'BUMABA NA ANG MAY-PAKPAK NA HALIMAW!' : 'PATUMBAHIN ANG ASWANG BOSS!';
+      duration = 4.2;
     } else if (append) {
-      this.ui.showBanner(
-        `WAVE ${waveNum}`,
-        `AUTO-SKIP! MAY BAGONG HORDE SA KALYE`,
-        false,
-        2.4,
-      );
-    } else {
-      this.ui.showBanner(
-        `WAVE ${waveNum}`,
-        waveNum === 1 ? 'RAKRAKAN NA! BANTAYAN ANG PLAZA' : 'SUMUSUGOD NA ANG MGA ZOMBIE!',
-      );
+      title = `WAVE ${waveNum}`;
+      sub = 'AUTO-SKIP! MAY BAGONG HORDE SA KALYE';
+      duration = 2.4;
+    }
+    this.ui.showBanner(title, sub, false, duration);
+    if (this.mpMode && this.mpIsHost) {
+      this.mp.broadcastFromHost({ t: 'banner', title, sub, isClear: false, duration });
     }
   }
 
@@ -604,18 +747,54 @@ class ZombieRushGame {
     const waveBonus = 50 + this.wave * 15;
     this.awardCash(waveBonus, false);
 
+    if (this.mpMode && this.mpIsHost) {
+      for (const [pid, p] of this.mpPlayers.entries()) {
+        if (pid === this.mp.youId) {
+          if (this.mpDowned) {
+            this.mpDowned = false;
+            this.hp = Math.round(this.playerMaxHp * 0.6);
+            this.player.setEnabled(this.isPlayActive() && !this.shopOpen);
+            this.ui.showToast('Nabuhay ka muli! (+60% HP)', 1.8);
+          }
+          p.downed = false;
+          p.reviveProg = 0;
+          p.hp = this.hp;
+          p.cash = this.cash;
+          p.totalCash = this.totalCashEarned;
+          p.bar = this.defenses.barricadeCount;
+          p.tur = this.defenses.turretCount;
+        } else {
+          if (p.downed) {
+            p.downed = false;
+            p.reviveProg = 0;
+            p.hp = Math.round(p.maxHp * 0.6);
+            this.mp.sendToClient(pid, { t: 'p_revived', hp: p.hp, byWaveClear: true });
+          }
+          p.cash += waveBonus;
+          p.totalCash += waveBonus;
+          if (p.char === PlayerCharacterId.TAMBAY) p.bar += 1;
+          else if (p.char === PlayerCharacterId.KATIPUNERO && this.wave % 2 === 0) p.tur += 1;
+          this.mp.sendToClient(pid, { t: 'p_cash', amount: waveBonus, showPopup: true });
+        }
+      }
+    }
+
     this.sfx.playWaveClear();
-    this.ui.showBanner(
-      `WAVE ${this.wave} MALINIS!`,
-      this.autoSkip
-        ? `+₱${waveBonus} BONUS · +90 BALA · [B] Tindahan · [5-9] Quick Buy`
-        : `+₱${waveBonus} BONUS · +90 BALA · [G] Next Wave · [5-9] Quick Buy`,
-      true,
-      3.5,
-    );
+    const title = `WAVE ${this.wave} MALINIS!`;
+    const sub = this.autoSkip
+      ? `+₱${waveBonus} BONUS · +90 BALA · [B] Tindahan · [5-9] Quick Buy`
+      : `+₱${waveBonus} BONUS · +90 BALA · [G] Next Wave · [5-9] Quick Buy`;
+    this.ui.showBanner(title, sub, true, 3.5);
+    if (this.mpMode && this.mpIsHost) {
+      this.mp.broadcastFromHost({ t: 'banner', title, sub, isClear: true, duration: 3.5 });
+    }
   }
 
   private toggleAutoSkip(): void {
+    if (this.mpMode && !this.mpIsHost) {
+      this.ui.showToast('Si Host lang ang puwedeng magpalit ng Auto Skip.', 1.5);
+      return;
+    }
     this.autoSkip = !this.autoSkip;
     if (this.autoSkip) {
       this.autoSkipTimer = AUTO_SKIP_DURATION;
@@ -633,6 +812,10 @@ class ZombieRushGame {
 
   private skipIntermission(): void {
     if (this.state !== GameState.INTERMISSION) return;
+    if (this.mpMode && !this.mpIsHost) {
+      this.ui.showToast('Si Host lang ang puwedeng mag-Next Wave.', 1.5);
+      return;
+    }
     this.setShopOpen(false);
     this.startWave(this.wave + 1);
   }
@@ -641,7 +824,7 @@ class ZombieRushGame {
     this.sfx.unlock();
     if (this.state === GameState.PLAYING || this.state === GameState.INTERMISSION) {
       this.shopOpen = false;
-      this.player.setEnabled(true);
+      this.player.setEnabled(!this.mpDowned);
       if (this.touchMode) {
         this.touchEngaged = true;
         this.requestImmersiveMode();
@@ -664,7 +847,7 @@ class ZombieRushGame {
         this.player.unlock();
       }
     } else {
-      this.player.setEnabled(true);
+      this.player.setEnabled(!this.mpDowned);
       if (this.touchMode) {
         this.touchEngaged = true;
       } else {
@@ -757,6 +940,12 @@ class ZombieRushGame {
 
   private buyShopItem(item: ShopItemId): void {
     this.sfx.unlock();
+
+    // Multiplayer guests forward shop purchases to host for authoritative wallet validation
+    if (this.mpMode && !this.mpIsHost) {
+      this.mp.sendToHost({ t: 'shop_buy', item });
+      return;
+    }
 
     switch (item) {
       case ShopItemId.DAMAGE: {
@@ -853,13 +1042,52 @@ class ZombieRushGame {
     }
   }
 
-  private damagePlayer(amount: number): void {
+  private damagePlayer(amount: number, targetId?: string): void {
     if (this.state !== GameState.PLAYING && this.state !== GameState.INTERMISSION) return;
+
+    // On multiplayer host, route damage to the hit teammate
+    if (this.mpMode && this.mpIsHost && targetId && targetId !== this.mp.youId) {
+      const p = this.mpPlayers.get(targetId);
+      if (!p || p.downed) return;
+      p.hp = Math.max(0, p.hp - amount);
+      this.mp.sendToClient(targetId, { t: 'p_hit', dmg: amount });
+      if (p.hp <= 0) {
+        p.downed = true;
+        p.reviveProg = 0;
+        this.mp.broadcastFromHost({
+          t: 'toast',
+          msg: `Natumba si ${p.name}! I-revive gamit ang [F]!`,
+          duration: 2.8,
+        });
+        this.ui.showToast(`Natumba si ${p.name}! I-revive gamit ang [F]!`, 2.8);
+        this.checkAllPlayersDowned();
+      }
+      return;
+    }
+
+    if (this.mpDowned) return;
     this.hp = Math.max(0, this.hp - amount);
     this.sfx.playPlayerDamage();
     this.ui.triggerDamageFlash();
 
     if (this.hp <= 0) {
+      if (this.mpMode) {
+        this.mpDowned = true;
+        this.releaseAllExternalTriggers();
+        this.defenses.setPlacementMode(null);
+        this.player.setEnabled(false);
+        if (this.mpIsHost) {
+          const selfRec = this.mpPlayers.get(this.mp.youId);
+          if (selfRec) {
+            selfRec.hp = 0;
+            selfRec.downed = true;
+            selfRec.reviveProg = 0;
+          }
+          this.checkAllPlayersDowned();
+        }
+        return;
+      }
+
       this.state = GameState.GAME_OVER;
       this.shopOpen = false;
       this.touchEngaged = false;
@@ -881,6 +1109,9 @@ class ZombieRushGame {
   }
 
   private onKeyDown(e: KeyboardEvent): void {
+    if (e.code === 'KeyF') {
+      this.mpReviveHeld = true;
+    }
     if (e.repeat) return;
 
     if (e.code === 'KeyM') {
@@ -1019,29 +1250,44 @@ class ZombieRushGame {
       this.player.getFootPosition(this.playerFootPos);
       this.camera.getWorldPosition(this.cameraWorldPos);
 
-      // Pause zombie movement only while player hasn't clicked back in from pause (shop keeps intermission running cleanly)
+      // Pause zombie movement only in solo mode while unlocked (in multiplayer, world stays live!)
       const playActive = this.isPlayActive();
-      const activeSimulation = playActive || this.state === GameState.INTERMISSION;
+      const activeSimulation = this.mpMode || playActive || this.state === GameState.INTERMISSION;
+      const isGuest = this.mpMode && !this.mpIsHost;
 
-      if (
-        this.state === GameState.INTERMISSION &&
-        this.autoSkip &&
-        (this.shopOpen || playActive || !this.touchMode)
-      ) {
-        this.intermissionTimer -= dt;
-        if (this.intermissionTimer <= 0) {
-          this.shopOpen = false;
-          this.player.setEnabled(playActive);
-          this.startWave(this.wave + 1, false);
-        }
-      } else if (this.state === GameState.PLAYING && this.autoSkip && playActive && !this.shopOpen) {
-        // Stack the next wave every 10s even if zombies from the current wave remain!
-        this.autoSkipTimer -= dt;
-        if (this.autoSkipTimer <= 0) {
-          const skipBonus = 35 + this.wave * 10;
-          this.awardCash(skipBonus, true, false);
-          this.weapons.refillReserveOnWaveClear();
-          this.startWave(this.wave + 1, true);
+      if (!isGuest) {
+        if (
+          this.state === GameState.INTERMISSION &&
+          this.autoSkip &&
+          (this.mpMode || this.shopOpen || playActive || !this.touchMode)
+        ) {
+          this.intermissionTimer -= dt;
+          if (this.intermissionTimer <= 0) {
+            this.shopOpen = false;
+            this.player.setEnabled(playActive && !this.mpDowned);
+            this.startWave(this.wave + 1, false);
+          }
+        } else if (
+          this.state === GameState.PLAYING &&
+          this.autoSkip &&
+          (this.mpMode || (playActive && !this.shopOpen))
+        ) {
+          // Stack the next wave every 10s even if zombies from the current wave remain!
+          this.autoSkipTimer -= dt;
+          if (this.autoSkipTimer <= 0) {
+            const skipBonus = 35 + this.wave * 10;
+            this.awardCash(skipBonus, true, false);
+            this.weapons.refillReserveOnWaveClear();
+            if (this.mpMode && this.mpIsHost) {
+              for (const [pid, p] of this.mpPlayers.entries()) {
+                if (pid === this.mp.youId) continue;
+                p.cash += skipBonus;
+                p.totalCash += skipBonus;
+                this.mp.sendToClient(pid, { t: 'p_cash', amount: skipBonus, showPopup: true });
+              }
+            }
+            this.startWave(this.wave + 1, true);
+          }
         }
       }
 
@@ -1049,6 +1295,7 @@ class ZombieRushGame {
       const canShoot =
         playActive &&
         !this.shopOpen &&
+        !this.mpDowned &&
         this.defenses.activePlacement === null;
       const isNanay = this.selectedCharacter === PlayerCharacterId.NANAY;
       const isTambay = this.selectedCharacter === PlayerCharacterId.TAMBAY;
@@ -1139,6 +1386,9 @@ class ZombieRushGame {
           );
       if (shot.fired) {
         this.ui.addCrosshairSpread(shot.crosshairSpread);
+        if (this.mpMode) {
+          this.broadcastLocalShotFx(shot.headshot ? 0xffd447 : 0xffe07d);
+        }
       }
       if (shot.hit) {
         this.ui.triggerHitmarker(shot.headshot);
@@ -1157,19 +1407,41 @@ class ZombieRushGame {
         },
       );
 
-      // Update zombies AI
-      if (activeSimulation) {
+      // Update zombies AI (host/solo) or smooth interpolation (multiplayer guest)
+      if (isGuest) {
+        this.zombies.updateRemoteVisuals(dt, this.cameraWorldPos);
+      } else if (activeSimulation) {
+        let targets: PlayerTarget[] | undefined;
+        if (this.mpMode && this.mpIsHost) {
+          this.syncHostLocalPlayerRecord();
+          this.mpTmpPlayerTargets.length = 0;
+          for (const p of this.mpPlayers.values()) {
+            this.mpTmpPlayerTargets.push({
+              id: p.id,
+              footPos: new THREE.Vector3(p.x, p.y, p.z),
+              alive: !p.downed,
+            });
+          }
+          targets = this.mpTmpPlayerTargets;
+        }
         this.zombies.update(
           dt,
           this.playerFootPos,
           this.cameraWorldPos,
           this.defenses,
-          (dmg) => this.damagePlayer(dmg),
+          (dmg, targetId) => this.damagePlayer(dmg, targetId),
+          targets,
         );
       }
 
-      // Wave clear check
-      if (this.state === GameState.PLAYING && this.zombies.remainingCount === 0) {
+      // Multiplayer avatar smoothing, revives & network sync ticks
+      if (this.mpMode) {
+        this.remotePlayers.update(dt);
+        this.updateMultiplayerReviveAndSync(dt);
+      }
+
+      // Wave clear check (host or solo)
+      if (!isGuest && this.state === GameState.PLAYING && this.zombies.remainingCount === 0) {
         this.enterIntermission();
       }
     }
@@ -1184,7 +1456,10 @@ class ZombieRushGame {
         intermissionTimer: Math.max(0, this.intermissionTimer),
         autoSkip: this.autoSkip,
         autoSkipTimer: Math.max(0, this.autoSkipTimer),
-        zombiesRemaining: this.zombies.remainingCount,
+        zombiesRemaining:
+          this.mpMode && !this.mpIsHost
+            ? this.mpGuestZombiesRemaining
+            : this.zombies.remainingCount,
         cash: this.cash,
         kills: this.kills,
         headshots: this.headshots,
@@ -1313,11 +1588,14 @@ class ZombieRushGame {
     window.removeEventListener('resize', this.handleResize);
     window.removeEventListener('orientationchange', this.handleResize);
     window.removeEventListener('keydown', this.handleKeyDown);
+    window.removeEventListener('keyup', this.handleKeyUp);
     window.removeEventListener('mousedown', this.handleMouseDown);
     window.removeEventListener('wheel', this.handleWheel);
     window.removeEventListener('contextmenu', this.handleContextMenu);
     window.removeEventListener('pointerdown', this.handleFirstTouch);
     document.removeEventListener('visibilitychange', this.handleVisibilityChange);
+    this.mp.dispose();
+    this.remotePlayers.dispose();
     this.mobileControls.dispose();
     this.player.dispose();
     this.weapons.dispose();
@@ -1330,6 +1608,771 @@ class ZombieRushGame {
     this.defenses.dispose();
     this.world.free();
     this.renderer.dispose();
+  }
+
+  // ==================== SAME-WIFI MULTIPLAYER CO-OP (MAX 5) ====================
+
+  private async openMultiplayerLobby(mode: MpTransportMode = 'AUTO'): Promise<void> {
+    this.sfx.unlock();
+    this.ui.setMultiplayerLobbyOpen(true);
+    this.ui.renderMpRoom(this.mp.room, this.mp.youId, this.mp.isHost);
+    const ok = await this.mp.connect(mode);
+    if (ok && this.mp.transport === 'LAN') {
+      this.ui.setMpLanIps(this.mp.lanIps);
+      this.mp.refreshRooms();
+    }
+  }
+
+  private getHeroBaseMaxHp(charId: PlayerCharacterId): number {
+    if (charId === PlayerCharacterId.TAMBAY) return 150;
+    if (charId === PlayerCharacterId.KATIPUNERO) return 120;
+    return 100;
+  }
+
+  private getSpawnPositionForSlot(slot: number, total: number): { x: number; z: number } {
+    if (total <= 1) return { x: 0, z: 2.0 };
+    const angle = (slot / total) * Math.PI * 2;
+    const radius = 2.6;
+    return {
+      x: round2(Math.sin(angle) * radius),
+      z: round2(Math.cos(angle) * radius),
+    };
+  }
+
+  private startMultiplayerAsHost(): void {
+    const room = this.mp.room;
+    if (!room || !this.mp.isHost) return;
+    this.sfx.unlock();
+
+    this.mpMode = true;
+    this.mpIsHost = true;
+    this.mpDowned = false;
+    this.mpPlayers.clear();
+    this.mpGuestReviving.clear();
+    this.remotePlayers.clearAll();
+    this.autoSkip = room.autoSkip;
+
+    const total = room.players.length;
+    const spawns = room.players.map((m, idx) => {
+      const sp = this.getSpawnPositionForSlot(idx, total);
+      const maxHp = this.getHeroBaseMaxHp(m.characterId);
+      const bar = m.characterId === PlayerCharacterId.TAMBAY ? 3 : 0;
+      const tur = m.characterId === PlayerCharacterId.KATIPUNERO ? 1 : 0;
+      this.mpPlayers.set(m.id, {
+        id: m.id,
+        name: m.name,
+        char: m.characterId,
+        slot: m.slot,
+        isHost: m.isHost,
+        x: sp.x,
+        y: 1.5,
+        z: sp.z,
+        yaw: 0,
+        pitch: 0,
+        spd: 0,
+        gnd: true,
+        hp: maxHp,
+        maxHp,
+        downed: false,
+        reviveProg: 0,
+        kills: 0,
+        hs: 0,
+        cash: STARTING_CASH,
+        totalCash: 0,
+        bar,
+        tur,
+        dmgLv: 1,
+        frLv: 1,
+      });
+      return {
+        id: m.id,
+        name: m.name,
+        char: m.characterId,
+        slot: m.slot,
+        maxHp,
+        x: sp.x,
+        z: sp.z,
+        bar,
+        tur,
+      };
+    });
+
+    const hostSpawn = spawns.find((s) => s.id === this.mp.youId) ?? spawns[0];
+    this.selectedCharacter = hostSpawn.char;
+
+    this.mp.setRoomStatus('PLAYING');
+    this.mp.broadcastFromHost({
+      t: 'game_start',
+      wave: 1,
+      autoSkip: this.autoSkip,
+      spawns,
+    });
+
+    this.setupMatchWorld(hostSpawn.x, hostSpawn.z);
+    this.zombies.setRemoteGuestMode(false, null);
+    this.zombies.setCoopPlayerCount(total);
+    this.zombies.setFxEmitter((fx) => {
+      this.mp.broadcastFromHost({ t: 'z_fx', ...fx });
+    });
+    this.defenses.setRemoteGuestMode(false, null);
+    this.defenses.setHostCallbacks(
+      (evt) => this.mp.broadcastFromHost({ t: 'def_fire', ...evt }),
+      () => {
+        this.mpDefDirty = true;
+      },
+    );
+    this.ui.setMultiplayerLobbyOpen(false);
+    this.ui.setMultiplayerMode(true, true);
+    this.mpSnapTimer = 0;
+    this.mpDefBeatTimer = 0;
+    this.mpDefDirty = true;
+    this.startWave(1, false);
+  }
+
+  private startMultiplayerAsGuest(msg: Extract<HostToClientMessage, { t: 'game_start' }>): void {
+    this.sfx.unlock();
+    this.mpMode = true;
+    this.mpIsHost = false;
+    this.mpDowned = false;
+    this.mpPlayers.clear();
+    this.remotePlayers.clearAll();
+    this.autoSkip = msg.autoSkip;
+    this.mpGuestZombiesRemaining = 0;
+
+    const mySpawn = msg.spawns.find((s) => s.id === this.mp.youId);
+    if (mySpawn) {
+      this.selectedCharacter = mySpawn.char;
+    }
+
+    this.setupMatchWorld(mySpawn?.x ?? 0, mySpawn?.z ?? 2.0);
+    if (mySpawn) {
+      this.playerMaxHp = mySpawn.maxHp;
+      this.hp = mySpawn.maxHp;
+      this.defenses.barricadeCount = mySpawn.bar;
+      this.defenses.turretCount = mySpawn.tur;
+    }
+
+    this.zombies.setFxEmitter(null);
+    this.zombies.setRemoteGuestMode(true, {
+      onRequestDamage: (zId, dmg, hs) => {
+        this.mp.sendToHost({ t: 'z_dmg', zId, dmg: round2(dmg), hs });
+      },
+      onRequestCc: (zId, stun, kbX, kbZ, kbStr) => {
+        this.mp.sendToHost({ t: 'z_cc', zId, stun, kbX, kbZ, kbStr });
+      },
+    });
+
+    this.defenses.setHostCallbacks(null, null);
+    this.defenses.setRemoteGuestMode(true, (defType, pos, yaw) => {
+      this.mp.sendToHost({
+        t: 'place_def',
+        defType,
+        x: round2(pos.x),
+        y: round2(pos.y),
+        z: round2(pos.z),
+        yaw: round2(yaw),
+      });
+    });
+
+    this.ui.setMultiplayerLobbyOpen(false);
+    this.ui.setMultiplayerMode(true, false);
+    this.mpInputTimer = 0;
+  }
+
+  private setupMatchWorld(spawnX: number, spawnZ: number): void {
+    this.zombies.clearAll();
+    this.defenses.clearAll();
+    this.weapons.reset();
+    this.nanay.reset();
+    this.tambay.reset();
+    this.katipunero.reset();
+    this.batangKalye.reset();
+    this.mangangaso.reset();
+    this.player.resetAt(spawnX, spawnZ, 0);
+
+    const isTambay = this.selectedCharacter === PlayerCharacterId.TAMBAY;
+    const isKatipunero = this.selectedCharacter === PlayerCharacterId.KATIPUNERO;
+    const isBatangKalye = this.selectedCharacter === PlayerCharacterId.BATANG_KALYE;
+
+    this.wave = 1;
+    this.intermissionTimer = 0;
+    this.autoSkipTimer = AUTO_SKIP_DURATION;
+    this.cash = STARTING_CASH;
+    this.totalCashEarned = 0;
+    this.kills = 0;
+    this.headshots = 0;
+    this.playerMaxHp = this.getHeroBaseMaxHp(this.selectedCharacter);
+    this.hp = this.playerMaxHp;
+    this.player.speedMultiplier = isBatangKalye ? 1.28 : 1.0;
+    this.defenses.barricadeMaxHp = isTambay ? 420 : 220;
+    this.defenses.useYeroBarricade = isTambay;
+    this.defenses.useLantakaTurret = isKatipunero;
+    this.defenses.lantakaDmgMult = 1;
+    this.defenses.barricadeCount = isTambay ? 3 : 0;
+    this.defenses.turretCount = isKatipunero ? 1 : 0;
+    this.shopOpen = false;
+    this.state = GameState.PLAYING;
+    this.releaseAllExternalTriggers();
+    this.showActiveCharacterWeapon();
+    this.player.setEnabled(true);
+    if (this.touchMode) {
+      this.touchEngaged = true;
+      this.requestImmersiveMode();
+    } else {
+      this.player.lock();
+    }
+  }
+
+  private handleClientToHostMessage(fromId: string, msg: ClientToHostMessage): void {
+    if (!this.mpMode || !this.mpIsHost) return;
+    const player = this.mpPlayers.get(fromId);
+    if (!player) return;
+
+    switch (msg.t) {
+      case 'p_state': {
+        player.x = msg.x;
+        player.y = msg.y;
+        player.z = msg.z;
+        player.yaw = msg.yaw;
+        player.pitch = msg.pitch;
+        player.spd = msg.spd;
+        player.gnd = msg.gnd;
+        this.mpGuestReviving.set(fromId, msg.revivingId);
+        break;
+      }
+      case 'z_dmg': {
+        const res = this.zombies.damageZombie(msg.zId, msg.dmg, msg.hs);
+        if (res.killed) {
+          player.kills += 1;
+          if (msg.hs) player.hs += 1;
+          player.cash += res.cashDrop;
+          player.totalCash += res.cashDrop;
+          this.mp.broadcastFromHost({
+            t: 'z_kill',
+            zId: msg.zId,
+            killerId: fromId,
+            cash: res.cashDrop,
+            hs: msg.hs,
+          });
+        }
+        break;
+      }
+      case 'z_cc': {
+        if (msg.stun && msg.stun > 0) {
+          this.zombies.stunZombie(msg.zId, msg.stun);
+        }
+        if (msg.kbStr && msg.kbStr > 0 && msg.kbX !== undefined && msg.kbZ !== undefined) {
+          this.zombies.applyKnockback(msg.zId, new THREE.Vector3(msg.kbX, 0, msg.kbZ), msg.kbStr);
+        }
+        break;
+      }
+      case 'shop_buy': {
+        this.processGuestShopPurchase(player, msg.item);
+        break;
+      }
+      case 'place_def': {
+        const isBar = msg.defType === DefenseType.BARRICADE;
+        if (isBar && player.bar <= 0) return;
+        if (!isBar && player.tur <= 0) return;
+        if (isBar) player.bar -= 1;
+        else player.tur -= 1;
+        this.defenses.spawnDefenseForOwner(
+          msg.defType,
+          new THREE.Vector3(msg.x, msg.y, msg.z),
+          msg.yaw,
+          {
+            isYero: isBar && player.char === PlayerCharacterId.TAMBAY,
+            isLantaka: !isBar && player.char === PlayerCharacterId.KATIPUNERO,
+            maxHp: isBar ? (player.char === PlayerCharacterId.TAMBAY ? 420 : 220) : 260,
+            ownerDmgMult: 1 + (player.dmgLv - 1) * 0.35,
+          },
+        );
+        this.mpDefDirty = true;
+        break;
+      }
+      case 'fx_shot': {
+        this.weapons.spawnTracer(
+          new THREE.Vector3(msg.fromX, msg.fromY, msg.fromZ),
+          new THREE.Vector3(msg.toX, msg.toY, msg.toZ),
+          msg.color,
+        );
+        this.remotePlayers.triggerAttackPulse(fromId);
+        this.mp.broadcastFromHost({
+          t: 'fx_shot',
+          fromId,
+          fromX: msg.fromX,
+          fromY: msg.fromY,
+          fromZ: msg.fromZ,
+          toX: msg.toX,
+          toY: msg.toY,
+          toZ: msg.toZ,
+          color: msg.color,
+        });
+        break;
+      }
+    }
+  }
+
+  private processGuestShopPurchase(p: NetPlayerSnapshot, item: ShopItemId): void {
+    let ok = false;
+    let message = '';
+
+    if (item === ShopItemId.DAMAGE) {
+      const cost = 75 + (p.dmgLv - 1) * 50;
+      if (p.cash >= cost) {
+        p.cash -= cost;
+        p.dmgLv += 1;
+        ok = true;
+        message = `Lakas ng Bala: Level ${p.dmgLv}!`;
+      } else {
+        message = `Kulang ang peso! Kailangan ₱${cost}`;
+      }
+    } else if (item === ShopItemId.FIRE_RATE) {
+      const cost = 80 + (p.frLv - 1) * 55;
+      if (p.frLv >= this.weapons.fireRateMaxLevel) {
+        message = 'Max level na ang Bilis ng Putok!';
+      } else if (p.cash >= cost) {
+        p.cash -= cost;
+        p.frLv += 1;
+        ok = true;
+        message = `Bilis ng Putok: Level ${p.frLv}!`;
+      } else {
+        message = `Kulang ang peso! Kailangan ₱${cost}`;
+      }
+    } else if (item === ShopItemId.MEDKIT) {
+      if (p.hp >= p.maxHp) {
+        message = 'Puno na ang buhay mo!';
+      } else if (p.cash >= MEDKIT_COST) {
+        p.cash -= MEDKIT_COST;
+        p.hp = Math.min(p.maxHp, p.hp + 50);
+        ok = true;
+        message = 'Gumaling +50 Buhay!';
+      } else {
+        message = `Kulang ang peso! Kailangan ₱${MEDKIT_COST}`;
+      }
+    } else if (item === ShopItemId.BARRICADE) {
+      if (p.cash >= BARRICADE_COST) {
+        p.cash -= BARRICADE_COST;
+        p.bar += 1;
+        ok = true;
+        message = `Yero Barricade handa na! (${p.bar} hawak)`;
+      } else {
+        message = `Kulang ang peso! Kailangan ₱${BARRICADE_COST}`;
+      }
+    } else if (item === ShopItemId.TURRET) {
+      if (p.cash >= TURRET_COST) {
+        p.cash -= TURRET_COST;
+        p.tur += 1;
+        ok = true;
+        message = `Auto-Turret handa na! (${p.tur} hawak)`;
+      } else {
+        message = `Kulang ang peso! Kailangan ₱${TURRET_COST}`;
+      }
+    }
+
+    this.mp.sendToClient(p.id, {
+      t: 'shop_ack',
+      ok,
+      item,
+      message,
+      cash: p.cash,
+      totalCash: p.totalCash,
+      hp: p.hp,
+      maxHp: p.maxHp,
+      dmgLv: p.dmgLv,
+      frLv: p.frLv,
+      bar: p.bar,
+      tur: p.tur,
+    });
+  }
+
+  private handleHostToClientMessage(msg: HostToClientMessage): void {
+    switch (msg.t) {
+      case 'game_start':
+        this.startMultiplayerAsGuest(msg);
+        break;
+      case 'world_snap': {
+        if (!this.mpMode || this.mpIsHost) return;
+        this.state = msg.state;
+        this.wave = msg.wave;
+        this.intermissionTimer = msg.intermissionTimer;
+        this.autoSkip = msg.autoSkip;
+        this.autoSkipTimer = msg.autoSkipTimer;
+        this.mpGuestZombiesRemaining = msg.zombiesRemaining;
+
+        const me = msg.players.find((p) => p.id === this.mp.youId);
+        if (me) {
+          this.hp = me.hp;
+          this.playerMaxHp = me.maxHp;
+          this.mpDowned = me.downed;
+          this.kills = me.kills;
+          this.headshots = me.hs;
+          this.cash = me.cash;
+          this.totalCashEarned = me.totalCash;
+          this.defenses.barricadeCount = me.bar;
+          this.defenses.turretCount = me.tur;
+          if (me.bar === 0 && this.defenses.activePlacement === DefenseType.BARRICADE) {
+            this.defenses.setPlacementMode(null);
+            this.showActiveCharacterWeapon();
+          } else if (me.tur === 0 && this.defenses.activePlacement === DefenseType.TURRET) {
+            this.defenses.setPlacementMode(null);
+            this.showActiveCharacterWeapon();
+          }
+        }
+
+        this.remotePlayers.syncPlayers(msg.players, this.mp.youId);
+        this.zombies.applyNetSnapshots(msg.zombies, msg.boss);
+        this.ui.updateSquadHud(this.toSquadHudEntries(msg.players));
+        break;
+      }
+      case 'def_snap':
+        this.defenses.applyNetSnapshots(msg.defs);
+        break;
+      case 'def_fire':
+        this.defenses.triggerRemoteFire(msg, this.weapons);
+        break;
+      case 'fx_shot':
+        if (msg.fromId !== this.mp.youId) {
+          this.weapons.spawnTracer(
+            new THREE.Vector3(msg.fromX, msg.fromY, msg.fromZ),
+            new THREE.Vector3(msg.toX, msg.toY, msg.toZ),
+            msg.color,
+          );
+          this.remotePlayers.triggerAttackPulse(msg.fromId);
+        }
+        break;
+      case 'z_kill':
+        this.zombies.triggerRemoteKill(msg.zId);
+        if (msg.killerId === this.mp.youId) {
+          this.ui.spawnCashFloat(msg.cash, msg.hs);
+        }
+        break;
+      case 'z_fx':
+        this.zombies.spawnRemoteFx(msg);
+        break;
+      case 'p_hit':
+        this.sfx.playPlayerDamage();
+        this.ui.triggerDamageFlash();
+        this.hp = Math.max(0, this.hp - msg.dmg);
+        if (this.hp <= 0) {
+          this.mpDowned = true;
+          this.releaseAllExternalTriggers();
+          this.defenses.setPlacementMode(null);
+          this.player.setEnabled(false);
+        }
+        break;
+      case 'p_revived':
+        this.mpDowned = false;
+        this.hp = msg.hp;
+        this.player.setEnabled(this.isPlayActive() && !this.shopOpen);
+        this.sfx.playBuy();
+        this.ui.showToast(
+          msg.byWaveClear ? 'Nabuhay ka muli! (+60% HP)' : 'Na-revive ka ng kakampi!',
+          2.0,
+        );
+        break;
+      case 'p_cash':
+        if (msg.showPopup) {
+          this.ui.spawnCashFloat(msg.amount, Boolean(msg.hs));
+        }
+        break;
+      case 'shop_ack': {
+        this.cash = msg.cash;
+        this.totalCashEarned = msg.totalCash;
+        this.hp = msg.hp;
+        this.playerMaxHp = msg.maxHp;
+        this.weapons.damageLevel = msg.dmgLv;
+        this.nanay.damageLevel = msg.dmgLv;
+        this.tambay.damageLevel = msg.dmgLv;
+        this.katipunero.damageLevel = msg.dmgLv;
+        this.batangKalye.damageLevel = msg.dmgLv;
+        this.mangangaso.damageLevel = msg.dmgLv;
+        this.weapons.fireRateLevel = msg.frLv;
+        this.nanay.fireRateLevel = msg.frLv;
+        this.tambay.fireRateLevel = msg.frLv;
+        this.katipunero.fireRateLevel = msg.frLv;
+        this.batangKalye.fireRateLevel = msg.frLv;
+        this.mangangaso.fireRateLevel = msg.frLv;
+        this.defenses.lantakaDmgMult = 1 + (msg.dmgLv - 1) * 0.35;
+        this.defenses.barricadeCount = msg.bar;
+        this.defenses.turretCount = msg.tur;
+        if (msg.ok) this.sfx.playBuy();
+        else this.sfx.playError();
+        this.ui.showToast(msg.message, 1.5);
+        break;
+      }
+      case 'banner':
+        if (msg.isClear) this.sfx.playWaveClear();
+        else this.sfx.playWaveStart();
+        this.ui.showBanner(msg.title, msg.sub, Boolean(msg.isClear), msg.duration ?? 2.6);
+        break;
+      case 'toast':
+        this.ui.showToast(msg.msg, msg.duration ?? 1.8);
+        break;
+      case 'game_over':
+        this.enterGameOverUI(msg.wave, msg.scoreboard);
+        break;
+      case 'rematch_lobby':
+        this.returnToLobbyClean();
+        break;
+    }
+  }
+
+  private broadcastLocalShotFx(color: number): void {
+    this.camera.getWorldDirection(this.mpTmpAimDir);
+    this.mpTmpAimEnd.copy(this.cameraWorldPos).addScaledVector(this.mpTmpAimDir, 28);
+    const fx = {
+      fromX: round2(this.cameraWorldPos.x),
+      fromY: round2(this.cameraWorldPos.y - 0.12),
+      fromZ: round2(this.cameraWorldPos.z),
+      toX: round2(this.mpTmpAimEnd.x),
+      toY: round2(this.mpTmpAimEnd.y),
+      toZ: round2(this.mpTmpAimEnd.z),
+      color,
+    };
+    if (this.mpIsHost) {
+      this.mp.broadcastFromHost({ t: 'fx_shot', fromId: this.mp.youId, ...fx });
+    } else {
+      this.mp.sendToHost({ t: 'fx_shot', ...fx });
+    }
+  }
+
+  private syncHostLocalPlayerRecord(): void {
+    const selfRec = this.mpPlayers.get(this.mp.youId);
+    if (!selfRec) return;
+    selfRec.x = round2(this.playerFootPos.x);
+    selfRec.y = round2(this.playerFootPos.y);
+    selfRec.z = round2(this.playerFootPos.z);
+    selfRec.yaw = round2(this.player.getYaw());
+    selfRec.pitch = round2(this.player.getPitch());
+    selfRec.spd = round2(this.player.moveSpeedRatio);
+    selfRec.gnd = this.player.isGrounded;
+    selfRec.hp = Math.ceil(this.hp);
+    selfRec.maxHp = this.playerMaxHp;
+    selfRec.downed = this.mpDowned;
+    selfRec.kills = this.kills;
+    selfRec.hs = this.headshots;
+    selfRec.cash = this.cash;
+    selfRec.totalCash = this.totalCashEarned;
+    selfRec.bar = this.defenses.barricadeCount;
+    selfRec.tur = this.defenses.turretCount;
+    selfRec.dmgLv = this.weapons.damageLevel;
+    selfRec.frLv = this.weapons.fireRateLevel;
+  }
+
+  private updateMultiplayerReviveAndSync(dt: number): void {
+    // Detect nearby downed teammate for local revive prompt
+    const nearbyDowned = !this.mpDowned
+      ? this.remotePlayers.getDownedNearby(this.playerFootPos, 2.8)
+      : null;
+    const holdingRevive = this.mpReviveHeld || this.mpTouchReviveHeld;
+    this.mpCurrentReviveTargetId = nearbyDowned && holdingRevive ? nearbyDowned.id : null;
+    this.ui.setDownedAndReviveUI(
+      this.mpDowned,
+      nearbyDowned ? nearbyDowned.name : null,
+      nearbyDowned ? nearbyDowned.reviveProg : 0,
+    );
+
+    if (this.mpIsHost) {
+      // Advance revives for all downed players on host
+      for (const target of this.mpPlayers.values()) {
+        if (!target.downed) {
+          target.reviveProg = 0;
+          continue;
+        }
+        let revivers = 0;
+        // Host reviving?
+        if (this.mpCurrentReviveTargetId === target.id && !this.mpDowned) {
+          revivers += 1;
+        }
+        // Any guest reviving?
+        for (const [gid, revTarget] of this.mpGuestReviving.entries()) {
+          if (revTarget !== target.id) continue;
+          const gp = this.mpPlayers.get(gid);
+          if (!gp || gp.downed) continue;
+          const dist = Math.hypot(gp.x - target.x, gp.z - target.z);
+          if (dist < 3.4) revivers += 1;
+        }
+        if (revivers > 0) {
+          target.reviveProg = Math.min(1, target.reviveProg + (dt * revivers) / 2.2);
+          if (target.reviveProg >= 1) {
+            target.downed = false;
+            target.reviveProg = 0;
+            target.hp = Math.round(target.maxHp * 0.5);
+            if (target.id === this.mp.youId) {
+              this.mpDowned = false;
+              this.hp = target.hp;
+              this.player.setEnabled(this.isPlayActive() && !this.shopOpen);
+              this.sfx.playBuy();
+              this.ui.showToast('Na-revive ka ng kakampi!', 1.8);
+            } else {
+              this.mp.sendToClient(target.id, { t: 'p_revived', hp: target.hp });
+            }
+          }
+        } else {
+          target.reviveProg = Math.max(0, target.reviveProg - dt * 0.4);
+        }
+      }
+
+      // Sync remote avatars & squad HUD on host
+      const list = [...this.mpPlayers.values()];
+      this.remotePlayers.syncPlayers(list, this.mp.youId);
+      this.ui.updateSquadHud(this.toSquadHudEntries(list));
+
+      // Broadcast compact world snapshot ~14 Hz
+      this.mpSnapTimer -= dt;
+      if (this.mpSnapTimer <= 0) {
+        this.mpSnapTimer = 0.072;
+        this.mp.broadcastFromHost({
+          t: 'world_snap',
+          state: this.state,
+          wave: this.wave,
+          intermissionTimer: round2(Math.max(0, this.intermissionTimer)),
+          autoSkip: this.autoSkip,
+          autoSkipTimer: round2(Math.max(0, this.autoSkipTimer)),
+          zombiesRemaining: this.zombies.remainingCount,
+          boss: this.zombies.getActiveBossInfo(),
+          players: list,
+          zombies: this.zombies.exportNetSnapshots(),
+        });
+      }
+
+      // Broadcast defenses on change + 2 Hz heartbeat for HP bars
+      this.mpDefBeatTimer -= dt;
+      if (this.mpDefDirty || this.mpDefBeatTimer <= 0) {
+        this.mpDefDirty = false;
+        this.mpDefBeatTimer = 0.5;
+        this.mp.broadcastFromHost({
+          t: 'def_snap',
+          defs: this.defenses.exportNetSnapshots(),
+        });
+      }
+    } else {
+      // Guest sends local transform/input at ~18 Hz
+      this.mpInputTimer -= dt;
+      if (this.mpInputTimer <= 0) {
+        this.mpInputTimer = 0.055;
+        this.player.getFootPosition(this.mpTmpFootPos);
+        this.mp.sendToHost({
+          t: 'p_state',
+          x: round2(this.mpTmpFootPos.x),
+          y: round2(this.mpTmpFootPos.y),
+          z: round2(this.mpTmpFootPos.z),
+          yaw: round2(this.player.getYaw()),
+          pitch: round2(this.player.getPitch()),
+          spd: round2(this.player.moveSpeedRatio),
+          gnd: this.player.isGrounded,
+          revivingId: this.mpCurrentReviveTargetId,
+        });
+      }
+    }
+  }
+
+  private toSquadHudEntries(list: NetPlayerSnapshot[]): SquadHudEntry[] {
+    return list
+      .slice()
+      .sort((a, b) => a.slot - b.slot)
+      .map((p) => ({
+        id: p.id,
+        name: p.name,
+        char: p.char,
+        slot: p.slot,
+        isYou: p.id === this.mp.youId,
+        isHost: p.isHost,
+        hp: p.hp,
+        maxHp: p.maxHp,
+        downed: p.downed,
+        kills: p.kills,
+      }));
+  }
+
+  private checkAllPlayersDowned(): void {
+    if (!this.mpMode || !this.mpIsHost) return;
+    if (this.state === GameState.GAME_OVER) return;
+    const anyAlive = [...this.mpPlayers.values()].some((p) => !p.downed);
+    if (anyAlive) return;
+
+    const scoreboard: NetScoreboardEntry[] = [...this.mpPlayers.values()].map((p) => ({
+      id: p.id,
+      name: p.name,
+      char: p.char,
+      slot: p.slot,
+      kills: p.kills,
+      hs: p.hs,
+      totalCash: p.totalCash,
+    }));
+    this.mp.broadcastFromHost({ t: 'game_over', wave: this.wave, scoreboard });
+    this.enterGameOverUI(this.wave, scoreboard);
+  }
+
+  private enterGameOverUI(wave: number, scoreboard: NetScoreboardEntry[]): void {
+    this.wave = wave;
+    this.state = GameState.GAME_OVER;
+    this.shopOpen = false;
+    this.touchEngaged = false;
+    this.mpDowned = false;
+    this.releaseAllExternalTriggers();
+    this.mobileControls.resetInputs();
+    this.defenses.setPlacementMode(null);
+    this.weapons.setVisible(false);
+    this.nanay.setVisible(false);
+    this.tambay.setVisible(false);
+    this.katipunero.setVisible(false);
+    this.batangKalye.setVisible(false);
+    this.mangangaso.setVisible(false);
+    this.player.setEnabled(false);
+    if (!this.touchMode) this.player.unlock();
+    this.sfx.playGameOver();
+    this.ui.showMultiplayerGameOver(wave, scoreboard, this.mpIsHost);
+  }
+
+  private rematchToLobby(): void {
+    if (!this.mpMode || !this.mpIsHost) return;
+    this.mp.setRoomStatus('LOBBY');
+    this.mp.broadcastFromHost({ t: 'rematch_lobby' });
+    this.returnToLobbyClean();
+  }
+
+  private returnToLobbyClean(): void {
+    this.zombies.clearAll();
+    this.defenses.clearAll();
+    this.remotePlayers.clearAll();
+    this.zombies.setRemoteGuestMode(false, null);
+    this.zombies.setFxEmitter(null);
+    this.zombies.setCoopPlayerCount(1);
+    this.defenses.setRemoteGuestMode(false, null);
+    this.defenses.setHostCallbacks(null, null);
+    this.mpMode = false;
+    this.mpDowned = false;
+    this.shopOpen = false;
+    this.state = GameState.MENU;
+    this.player.setEnabled(false);
+    if (!this.touchMode) this.player.unlock();
+    this.ui.setMultiplayerMode(false, false);
+    this.ui.setMultiplayerLobbyOpen(true);
+    this.ui.renderMpRoom(this.mp.room, this.mp.youId, this.mp.isHost);
+  }
+
+  private exitMultiplayerToMenu(): void {
+    if (this.mp.inRoom) this.mp.leaveRoom();
+    this.zombies.clearAll();
+    this.defenses.clearAll();
+    this.remotePlayers.clearAll();
+    this.zombies.setRemoteGuestMode(false, null);
+    this.zombies.setFxEmitter(null);
+    this.zombies.setCoopPlayerCount(1);
+    this.defenses.setRemoteGuestMode(false, null);
+    this.defenses.setHostCallbacks(null, null);
+    this.mpMode = false;
+    this.mpIsHost = false;
+    this.mpDowned = false;
+    this.shopOpen = false;
+    this.state = GameState.MENU;
+    this.player.setEnabled(false);
+    if (!this.touchMode) this.player.unlock();
+    this.ui.setMultiplayerMode(false, false);
+    this.ui.renderMpRoom(null, this.mp.youId, false);
+    this.ui.setMultiplayerLobbyOpen(false);
   }
 }
 
